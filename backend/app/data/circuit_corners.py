@@ -16,9 +16,11 @@ from typing import Any
 
 import httpx
 
+from backend.app.config import settings
+
 logger = logging.getLogger("pitwall.data.circuit_corners")
 
-NICKNAMES_PATH = Path("./data/corner_nicknames.json")
+NICKNAMES_PATH = settings.CORNER_NICKNAMES_PATH
 LEARNED_ALIASES_PATH = Path("./data/learned_aliases.json")
 CIRCUIT_CACHE_DIR = Path("./data/openf1_cache/circuits")
 
@@ -133,14 +135,22 @@ class CircuitCornerEngine:
 
     def __init__(
         self,
-        nicknames_file: Path | str = NICKNAMES_PATH,
-        learned_aliases_file: Path | str = LEARNED_ALIASES_PATH,
-        cache_dir: Path | str = CIRCUIT_CACHE_DIR,
+        nicknames_file: Path | str | None = None,
+        learned_aliases_file: Path | str | None = None,
+        cache_dir: Path | str | None = None,
     ):
-        self.nicknames_file = Path(nicknames_file)
-        self.learned_aliases_file = Path(learned_aliases_file)
-        self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.nicknames_file = Path(nicknames_file) if nicknames_file is not None else settings.CORNER_NICKNAMES_PATH
+        self.seed_learned_aliases_file = LEARNED_ALIASES_PATH
+        self.learned_aliases_file = (
+            Path(learned_aliases_file) if learned_aliases_file is not None else settings.get_learned_aliases_path()
+        )
+        self.seed_cache_dir = CIRCUIT_CACHE_DIR
+        self._allow_seed_cache = cache_dir is None
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else settings.get_circuit_cache_dir()
+        try:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            logger.warning(f"Circuit cache mkdir skipped ({self.cache_dir}): {e}")
         self._lock = threading.RLock()
         self._nicknames: list[dict[str, Any]] = []
         self._learned_aliases: dict[str, Any] = {}
@@ -156,18 +166,23 @@ class CircuitCornerEngine:
                 logger.error(f"Error loading {self.nicknames_file}: {e}")
                 self._nicknames = []
 
-        if self.learned_aliases_file.exists():
-            try:
-                with open(self.learned_aliases_file, "r", encoding="utf-8") as f:
-                    self._learned_aliases = json.load(f)
-            except Exception as e:
-                logger.error(f"Error loading {self.learned_aliases_file}: {e}")
-                self._learned_aliases = {}
-        else:
-            self._learned_aliases = {}
+        self._learned_aliases = {}
+        for alias_path in (self.seed_learned_aliases_file, self.learned_aliases_file):
+            if alias_path.exists():
+                try:
+                    with open(alias_path, "r", encoding="utf-8") as f:
+                        loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            self._learned_aliases.update(loaded)
+                except Exception as e:
+                    logger.error(f"Error loading {alias_path}: {e}")
 
-    def get_circuit_info(self, circuit_identifier: str | int) -> dict[str, Any] | None:
-        """Resolve a circuit identifier (name, GP, key, slug) to canonical metadata."""
+    def get_circuit_info(
+        self,
+        circuit_identifier: str | int,
+        year: int | None = None,
+    ) -> dict[str, Any] | None:
+        """Resolve a circuit identifier (name, GP, key, slug) via static metadata, DuckDB, or OpenF1."""
         if isinstance(circuit_identifier, int):
             for info in CIRCUIT_METADATA.values():
                 if info["key"] == circuit_identifier:
@@ -175,14 +190,38 @@ class CircuitCornerEngine:
             return {"key": circuit_identifier, "slug": f"circuit_{circuit_identifier}", "name": f"Circuit {circuit_identifier}"}
 
         norm = str(circuit_identifier).lower().strip()
-        # Direct lookup
+        if not norm:
+            return None
+
+        # 1. Direct lookup
         if norm in CIRCUIT_METADATA:
             return CIRCUIT_METADATA[norm]
 
-        # Partial matching
-        for k, info in CIRCUIT_METADATA.items():
-            if k in norm or norm in k:
-                return info
+        # 2. Longest-key whole/partial matching
+        for k in sorted(CIRCUIT_METADATA.keys(), key=len, reverse=True):
+            if k in norm or (len(norm) >= 3 and norm in k):
+                return CIRCUIT_METADATA[k]
+
+        # 3. Dynamic OpenF1 session lookup for newer / previously unseen F1 calendar circuits (2023+)
+        if year is not None and year >= 2023:
+            try:
+                from backend.app.data.openf1_client import get_openf1_client
+                sessions = get_openf1_client().get_sessions(year=year)
+                for s in sessions:
+                    c_short = (s.get("circuit_short_name") or "").lower()
+                    country = (s.get("country_name") or "").lower()
+                    loc = (s.get("location") or "").lower()
+                    if any(val and (val in norm or norm in val) for val in (c_short, country, loc)):
+                        c_key = s.get("circuit_key")
+                        if c_key is not None:
+                            slug = re.sub(r"[^a-z0-9]+", "_", (c_short or loc or norm)).strip("_")
+                            return {
+                                "key": int(c_key),
+                                "slug": slug,
+                                "name": s.get("circuit_short_name") or s.get("location") or str(circuit_identifier),
+                            }
+            except Exception as e:
+                logger.debug(f"Dynamic OpenF1 circuit lookup skipped for '{circuit_identifier}': {e}")
 
         return None
 
@@ -190,13 +229,20 @@ class CircuitCornerEngine:
         """
         Fetch MultiViewer circuit geometry from disk cache or upstream API.
         """
-        cache_file = self.cache_dir / f"{circuit_key}_{year}.json"
-        if cache_file.exists():
-            try:
-                with open(cache_file, "r", encoding="utf-8") as f:
-                    return json.load(f)
-            except Exception as e:
-                logger.warning(f"Error reading circuit cache {cache_file}: {e}")
+        # Check runtime cache, then bundled seed cache
+        candidate_files = [self.cache_dir / f"{circuit_key}_{year}.json"]
+        if self._allow_seed_cache:
+            seed_file = self.seed_cache_dir / f"{circuit_key}_{year}.json"
+            if seed_file != candidate_files[0]:
+                candidate_files.append(seed_file)
+        for cache_file in candidate_files:
+            if cache_file.exists():
+                try:
+                    with open(cache_file, "r", encoding="utf-8") as f:
+                        return json.load(f)
+                except Exception as e:
+                    logger.warning(f"Error reading circuit cache {cache_file}: {e}")
+        cache_file = candidate_files[0]
 
         url = f"https://api.multiviewer.app/api/v1/circuits/{circuit_key}/{year}"
         try:
@@ -250,7 +296,7 @@ class CircuitCornerEngine:
         GUARANTEE: Checks nicknames and learned aliases BEFORE numeric regexes
         so '130R' NEVER resolves to Turn 130!
         """
-        circuit_info = self.get_circuit_info(circuit_query)
+        circuit_info = self.get_circuit_info(circuit_query, year=year)
         circuit_slug = circuit_info["slug"] if circuit_info else str(circuit_query).lower()
         circuit_key = circuit_info["key"] if circuit_info else 0
         circuit_name = circuit_info["name"] if circuit_info else str(circuit_query)
@@ -321,7 +367,21 @@ class CircuitCornerEngine:
 
         if turn_match:
             turn_number = int(turn_match.group(1))
+            geom = self.fetch_circuit_geometry(circuit_key, year) if circuit_key else None
             coords = self.get_corner_coordinates(circuit_key, turn_number, year)
+            if geom and geom.get("corners") and coords is None:
+                return {
+                    "resolved": False,
+                    "unknown_corner": True,
+                    "query": corner_query,
+                    "circuit": circuit_name,
+                    "circuit_slug": circuit_slug,
+                    "circuit_key": circuit_key,
+                    "hint": (
+                        f"Turn {turn_number} does not exist at {circuit_name} "
+                        f"(layout has {len(geom['corners'])} turns)."
+                    ),
+                }
             return {
                 "resolved": True,
                 "circuit_key": circuit_key,
@@ -345,6 +405,125 @@ class CircuitCornerEngine:
             "hint": f"Unknown corner '{corner_query}' at {circuit_name}. Please specify a valid corner nickname or Turn number.",
         }
 
+    def _iter_known_corner_entries(self, circuit_slug: str | None = None) -> list[dict[str, Any]]:
+        """
+        Return merged curated and learned corner entries, prioritizing entries for circuit_slug.
+        Sorted longest-nickname-first to avoid partial substring collisions.
+        """
+        entries: list[dict[str, Any]] = []
+        for entry in self._learned_aliases.values():
+            if isinstance(entry, dict) and entry.get("nickname"):
+                entries.append({
+                    "circuit_key": str(entry.get("circuit_slug") or "").lower(),
+                    "turn_number": entry.get("turn_number"),
+                    "nickname": str(entry["nickname"]),
+                    "marquee": False,
+                })
+        for entry in self._nicknames:
+            if isinstance(entry, dict) and entry.get("nickname"):
+                entries.append(entry)
+
+        def _sort_key(item: dict[str, Any]) -> tuple[int, int]:
+            same_circuit = 1 if (circuit_slug and item.get("circuit_key") == circuit_slug) else 0
+            return (-same_circuit, -len(str(item.get("nickname", ""))))
+
+        return sorted(entries, key=_sort_key)
+
+    def find_corner_in_query(
+        self,
+        query: str,
+        circuit_query: str | int | None = None,
+        extract_unknown_phrase: bool = True,
+        year: int | None = None,
+    ) -> str | None:
+        """
+        Dynamically identify a corner reference in natural-language user text without
+        relying on hardcoded corner lists. Checks:
+        1. Curated & runtime-learned corner aliases (e.g. Copse, Maggotts, 130R, Pouhon)
+        2. Explicit numeric turn references ('Turn 9', 'Curva 4', 'T12')
+        3. Arbitrary corner phrasing ('through <Corner Name> at ...') so ResearchAgent
+           can look up and learn previously unseen corner names on the fly.
+        """
+        q = (query or "").strip().lower()
+        if not q:
+            return None
+
+        circuit_info = self.get_circuit_info(circuit_query, year=year) if circuit_query else None
+        circuit_slug = circuit_info["slug"] if circuit_info else (str(circuit_query).lower() if circuit_query else None)
+
+        # 1. Dynamic lookup across all curated + learned nicknames (BEFORE numeric regexes)
+        for entry in self._iter_known_corner_entries(circuit_slug=circuit_slug):
+            nick = str(entry.get("nickname") or "").strip()
+            nick_lower = nick.lower()
+            if not nick_lower:
+                continue
+            if re.search(rf"(?<![a-z0-9]){re.escape(nick_lower)}(?![a-z0-9])", q):
+                return nick
+
+        # 2. Generic turn/corner number ('Turn 9', 'Corner 5', 'Curva 3', 'T1', '5th turn')
+        m_turn = re.search(r"\b(?:turn|corner|curva|t)\s*(\d+)\b", q)
+        if not m_turn:
+            m_turn = re.search(r"\b(\d+)(?:st|nd|rd|th)\s*(?:turn|corner)\b", q)
+        if m_turn:
+            return f"Turn {m_turn.group(1)}"
+
+        if not extract_unknown_phrase:
+            return None
+
+        # 3. Extract uncached corner phrase ('through <Corner>', 'in <Corner> corner/of <Circuit>')
+        non_corner_tokens = {
+            "the", "a", "an", "lap", "full lap", "entire lap", "whole lap", "telemetry", "qualifying",
+            "race", "sprint", "practice", "fp1", "fp2", "fp3", "session", "sector", "traffic",
+            "verstappen", "norris", "hamilton", "leclerc", "piastri", "alonso", "sainz", "russell",
+            "perez", "antonelli", "bearman", "hadjar", "bortoleto", "lawson", "tsunoda", "albon",
+        }
+        phrase_patterns = [
+            r"\b(?:through|into)\s+(?:the\s+)?([a-z0-9][a-z0-9'\-\s]{1,35}?)(?=\s+(?:at|in|on|during|for|of|gp|grand\s+prix|\d{4})\b|$)",
+            r"\b(?:in|at)\s+(?:the\s+)?([a-z0-9][a-z0-9'\-\s]{1,35}?)\s+(?:corner|of\s+[a-z])",
+        ]
+        for pat in phrase_patterns:
+            m_phrase = re.search(pat, q)
+            if not m_phrase:
+                continue
+            candidate = m_phrase.group(1).strip(" .,?!")
+            candidate_norm = re.sub(r"\b(?:corner|turn)\b", "", candidate).strip()
+            if (
+                candidate_norm
+                and candidate_norm not in non_corner_tokens
+                and candidate not in non_corner_tokens
+                and not re.fullmatch(r"\d{4}", candidate_norm)
+                and self.get_circuit_info(candidate_norm) is None
+            ):
+                return candidate.title()
+
+        return None
+
+    def resolve_default_corner(
+        self,
+        circuit_query: str | int,
+        fallback: str | None = None,
+        year: int | None = None,
+    ) -> str:
+        """
+        Return the default corner for a circuit follow-up (e.g. 'What about Suzuka?')
+        from corner_nicknames.json / learned_aliases / fallback, never hardcoded in orchestrator.
+        """
+        circuit_info = self.get_circuit_info(circuit_query, year=year)
+        circuit_slug = circuit_info["slug"] if circuit_info else str(circuit_query).lower()
+
+        for entry in self._nicknames:
+            if entry.get("circuit_key") == circuit_slug and entry.get("marquee"):
+                return str(entry["nickname"])
+
+        if fallback:
+            return fallback
+
+        for entry in self._iter_known_corner_entries(circuit_slug=circuit_slug):
+            if entry.get("circuit_key") == circuit_slug:
+                return str(entry["nickname"])
+
+        return "Turn 1"
+
     def learn_alias(
         self,
         circuit_slug: str,
@@ -364,6 +543,7 @@ class CircuitCornerEngine:
                 "source": source,
             }
             try:
+                self.learned_aliases_file.parent.mkdir(parents=True, exist_ok=True)
                 with open(self.learned_aliases_file, "w", encoding="utf-8") as f:
                     json.dump(self._learned_aliases, f, indent=2)
                 logger.info(f"Learned alias saved: {alias_key} -> Turn {turn_number}")

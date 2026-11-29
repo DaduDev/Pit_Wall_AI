@@ -225,3 +225,43 @@ def test_openf1_seeded_cache_fallback_when_runtime_cache_empty(tmp_path, monkeyp
     sessions = client.get_sessions(year=2024)
     assert len(sessions) == 1
     assert sessions[0]["session_key"] == 9586
+
+
+def test_openf1_null_drs_channel_2026_handled_safely(tmp_path, monkeypatch):
+    """
+    2026 F1 cars removed DRS, so OpenF1 car_data returns drs=None on every sample.
+    Verify channel normalization coerces null channels to 0 without raising TypeError.
+    """
+    from backend.app.data.openf1_client import OpenF1Client
+
+    client = OpenF1Client(cache_dir=tmp_path, min_request_interval=0.0)
+    monkeypatch.setattr(
+        client,
+        "resolve_session",
+        lambda year, grand_prix, session_type="Q": {"session_key": 9999, "circuit_short_name": "Monza"},
+    )
+    monkeypatch.setattr(
+        client,
+        "get_drivers",
+        lambda session_key: [{"driver_number": 1, "name_acronym": "VER", "team_name": "Red Bull Racing", "team_colour": "3671C6"}],
+    )
+    monkeypatch.setattr(
+        client,
+        "get_laps",
+        lambda session_key, driver_number=None: [{"lap_number": 12, "lap_duration": 79.5, "date_start": "2026-09-05T14:30:00+00:00"}],
+    )
+    monkeypatch.setattr(
+        client,
+        "get_car_data",
+        lambda session_key, driver_number, date_start, date_end: [
+            {"date": "2026-09-05T14:30:00.000+00:00", "speed": 310, "throttle": 100, "brake": 0, "n_gear": 8, "rpm": 11500, "drs": None},
+            {"date": "2026-09-05T14:30:00.500+00:00", "speed": 318, "throttle": 100, "brake": None, "n_gear": 8, "rpm": None, "drs": None},
+        ],
+    )
+    monkeypatch.setattr(client, "get_location", lambda *args, **kwargs: [])
+
+    res = client.load_openf1_driver_lap(2026, "Italy", "VER", "Q")
+    df = res["telemetry"]
+    assert (df["DRS"] == 0).all()
+    assert df["nGear"].tolist() == [8, 8]
+    assert df["Speed"].tolist() == [310.0, 318.0]

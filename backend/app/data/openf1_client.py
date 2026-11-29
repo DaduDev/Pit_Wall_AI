@@ -580,6 +580,70 @@ class OpenF1Client:
 
         return candidates[0] if candidates else None
 
+    def resolve_top_session_drivers(
+        self,
+        year: int,
+        grand_prix: str,
+        session_type: str = "Q",
+        exclude: Optional[str] = None,
+        limit: int = 2,
+    ) -> List[str]:
+        """
+        Dynamically identify the fastest drivers in an OpenF1 session by best valid timed lap.
+        Used when a user asks e.g. 'Who was faster in Turn 5 of Suzuka?' without naming drivers.
+        """
+        session = self.resolve_session(year=year, grand_prix=grand_prix, session_type=session_type)
+        if not session:
+            raise ValueError(f"Could not find OpenF1 session for {year} {grand_prix} '{session_type}'")
+
+        session_key = session["session_key"]
+        drivers = self.get_drivers(session_key=session_key)
+        laps = self.get_laps(session_key=session_key)
+        if not drivers or not laps:
+            raise ValueError(f"No driver/lap classification available in OpenF1 session {session_key}")
+
+        num_to_code: Dict[int, str] = {}
+        for d in drivers:
+            num = d.get("driver_number")
+            acr = (d.get("name_acronym") or "").strip().upper()
+            if num is not None and acr:
+                num_to_code[int(num)] = acr
+
+        best_by_driver: Dict[str, float] = {}
+        for lap in laps:
+            dur = lap.get("lap_duration")
+            num = lap.get("driver_number")
+            if dur is None or num is None or lap.get("date_start") is None:
+                continue
+            if lap.get("is_pit_out_lap", False):
+                continue
+            code = num_to_code.get(int(num))
+            if not code:
+                continue
+            dur_f = float(dur)
+            if dur_f > 0 and (code not in best_by_driver or dur_f < best_by_driver[code]):
+                best_by_driver[code] = dur_f
+
+        if not best_by_driver:
+            for lap in laps:
+                dur = lap.get("lap_duration")
+                num = lap.get("driver_number")
+                if dur is None or num is None:
+                    continue
+                code = num_to_code.get(int(num))
+                if code:
+                    dur_f = float(dur)
+                    if dur_f > 0 and (code not in best_by_driver or dur_f < best_by_driver[code]):
+                        best_by_driver[code] = dur_f
+
+        excl_upper = exclude.strip().upper() if exclude else None
+        ranked = [
+            code
+            for code, _ in sorted(best_by_driver.items(), key=lambda kv: kv[1])
+            if code != excl_upper
+        ]
+        return ranked[:limit]
+
     def load_openf1_driver_lap(
         self,
         year: int,
@@ -693,13 +757,18 @@ class OpenF1Client:
             merged["Y"] = 0.0
             merged["Z"] = 0.0
 
-        # Channel normalization
-        merged["Speed"] = merged["speed"].astype(float)
-        merged["Throttle"] = merged["throttle"].astype(float)
-        merged["Brake"] = np.where(merged["brake"] > 0, 100.0, 0.0)
-        merged["nGear"] = merged["n_gear"].astype(int)
-        merged["RPM"] = merged["rpm"].astype(float) if "rpm" in merged else 0.0
-        merged["DRS"] = merged["drs"].astype(int) if "drs" in merged else 0
+        # Channel normalization (null-safe for e.g. 2026 cars where DRS is null)
+        def _numeric_channel(col: str, dtype: Any, default: float | int = 0) -> pd.Series:
+            if col not in merged:
+                return pd.Series(default, index=merged.index, dtype=dtype)
+            return pd.to_numeric(merged[col], errors="coerce").fillna(default).astype(dtype)
+
+        merged["Speed"] = _numeric_channel("speed", float, 0.0)
+        merged["Throttle"] = _numeric_channel("throttle", float, 0.0)
+        merged["Brake"] = np.where(_numeric_channel("brake", float, 0.0) > 0, 100.0, 0.0)
+        merged["nGear"] = _numeric_channel("n_gear", int, 0)
+        merged["RPM"] = _numeric_channel("rpm", float, 0.0)
+        merged["DRS"] = _numeric_channel("drs", int, 0)
 
         # Elapsed time in seconds
         t0 = merged["date"].iloc[0]

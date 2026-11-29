@@ -306,12 +306,12 @@ class ResearchAgent:
             },
         }
 
-    def resolve_and_learn_corner(self, circuit: str, corner_query: str) -> Dict[str, Any]:
+    def resolve_and_learn_corner(self, circuit: str, corner_query: str, year: int = 2024) -> Dict[str, Any]:
         """
         Research an unknown corner nickname, determine its official turn number,
         verify against MultiViewer geometry, and save to learned_aliases.json.
         """
-        circuit_info = self.corner_engine.get_circuit_info(circuit)
+        circuit_info = self.corner_engine.get_circuit_info(circuit, year=year)
         circuit_slug = circuit_info["slug"] if circuit_info else circuit.lower().replace(" ", "_")
         circuit_key = circuit_info["key"] if circuit_info else 0
 

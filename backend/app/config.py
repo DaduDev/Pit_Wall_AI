@@ -118,6 +118,14 @@ class Settings(BaseSettings):
         """Return writable runtime OpenF1 cache directory ({CACHE_DIR}/openf1_cache)."""
         return self.get_cache_root() / "openf1_cache"
 
+    def get_circuit_cache_dir(self) -> Path:
+        """Return writable runtime MultiViewer circuit cache directory."""
+        return self.get_openf1_runtime_cache_dir() / "circuits"
+
+    def get_learned_aliases_path(self) -> Path:
+        """Return writable runtime learned corner aliases JSON path."""
+        return self.get_cache_root() / "learned_aliases.json"
+
     def get_artifact_cache_dir(self) -> Path:
         """Return writable runtime ArtifactStore directory ({CACHE_DIR}/artifacts)."""
         return self.get_cache_root() / "artifacts"

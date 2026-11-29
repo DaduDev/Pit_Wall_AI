@@ -7,7 +7,7 @@
   { "circuit_key": "silverstone", "turn_number": 6, "nickname": "Brooklands", "distance_m": 2250.0 },
   { "circuit_key": "silverstone", "turn_number": 7, "nickname": "Luffield", "distance_m": 2550.0 },
   { "circuit_key": "silverstone", "turn_number": 8, "nickname": "Woodcote", "distance_m": 2750.0 },
-  { "circuit_key": "silverstone", "turn_number": 9, "nickname": "Copse", "distance_m": 2980.0 },
+  { "circuit_key": "silverstone", "turn_number": 9, "nickname": "Copse", "distance_m": 2980.0, "marquee": true },
   { "circuit_key": "silverstone", "turn_number": 10, "nickname": "Maggotts", "distance_m": 3320.0 },
   { "circuit_key": "silverstone", "turn_number": 11, "nickname": "Becketts", "distance_m": 3550.0 },
   { "circuit_key": "silverstone", "turn_number": 13, "nickname": "Chapel", "distance_m": 3800.0 },
@@ -16,7 +16,7 @@
   { "circuit_key": "silverstone", "turn_number": 18, "nickname": "Club", "distance_m": 5400.0 },
 
   { "circuit_key": "spa", "turn_number": 1, "nickname": "La Source", "distance_m": 350.0 },
-  { "circuit_key": "spa", "turn_number": 2, "nickname": "Eau Rouge", "distance_m": 900.0 },
+  { "circuit_key": "spa", "turn_number": 2, "nickname": "Eau Rouge", "distance_m": 900.0, "marquee": true },
   { "circuit_key": "spa", "turn_number": 3, "nickname": "Raidillon", "distance_m": 1150.0 },
   { "circuit_key": "spa", "turn_number": 5, "nickname": "Les Combes", "distance_m": 2100.0 },
   { "circuit_key": "spa", "turn_number": 7, "nickname": "Malmedy", "distance_m": 2550.0 },
@@ -53,7 +53,7 @@
   { "circuit_key": "suzuka", "turn_number": 11, "nickname": "Hairpin", "distance_m": 3050.0 },
   { "circuit_key": "suzuka", "turn_number": 13, "nickname": "Spoon Curve", "distance_m": 4100.0 },
   { "circuit_key": "suzuka", "turn_number": 13, "nickname": "Spoon", "distance_m": 4100.0 },
-  { "circuit_key": "suzuka", "turn_number": 15, "nickname": "130R", "distance_m": 4900.0 },
+  { "circuit_key": "suzuka", "turn_number": 15, "nickname": "130R", "distance_m": 4900.0, "marquee": true },
   { "circuit_key": "suzuka", "turn_number": 16, "nickname": "Casio Triangle", "distance_m": 5300.0 },
   { "circuit_key": "suzuka", "turn_number": 16, "nickname": "Chicane", "distance_m": 5300.0 },
 

@@ -134,12 +134,16 @@ class TelemetryAgent:
                 return base_res if isinstance(base_res, dict) else {"success": False, "error": "Corner telemetry failed"}
 
             # 4. Store raw telemetry arrays in ArtifactStore
+            resolved_drivers = (
+                base_res.get("trace", {}).get("telemetry_params", {}).get("drivers")
+                or [driver_1, driver_2]
+            )
             dataset_metadata = {
                 "domain": "corner_telemetry",
                 "year": year,
                 "grand_prix": grand_prix,
                 "session_type": session_type,
-                "drivers": [driver_1, driver_2],
+                "drivers": resolved_drivers,
                 "turn_number": turn_num,
                 "corner_nickname": corner_nick,
                 "metrics": base_res.get("metrics"),

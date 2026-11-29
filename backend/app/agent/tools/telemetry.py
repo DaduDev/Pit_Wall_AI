@@ -59,9 +59,9 @@ def extract_lap_telemetry(lap: Any) -> pd.DataFrame:
     else:
         df["Brake"] = np.where(tel["Brake"] > 0, 100.0, 0.0)
 
-    df["nGear"] = tel["nGear"].to_numpy(dtype=int)
-    df["RPM"] = tel["RPM"].to_numpy(dtype=float) if "RPM" in tel else 0.0
-    df["DRS"] = tel["DRS"].to_numpy(dtype=int) if "DRS" in tel else 0
+    df["nGear"] = pd.to_numeric(tel["nGear"], errors="coerce").fillna(0).to_numpy(dtype=int)
+    df["RPM"] = pd.to_numeric(tel["RPM"], errors="coerce").fillna(0.0).to_numpy(dtype=float) if "RPM" in tel else 0.0
+    df["DRS"] = pd.to_numeric(tel["DRS"], errors="coerce").fillna(0).to_numpy(dtype=int) if "DRS" in tel else 0
     df["X"] = tel["X"].to_numpy(dtype=float) if "X" in tel else 0.0
     df["Y"] = tel["Y"].to_numpy(dtype=float) if "Y" in tel else 0.0
     df["Z"] = tel["Z"].to_numpy(dtype=float) if "Z" in tel else 0.0
@@ -170,12 +170,13 @@ def load_cached_fixture_lap(
             car_df["Y"] = 0.0
             car_df["Z"] = 0.0
 
-        car_df["Speed"] = car_df["speed"].astype(float)
-        car_df["Throttle"] = car_df["throttle"].astype(float)
-        car_df["Brake"] = np.where(car_df["brake"] > 0, 100.0, 0.0)
-        car_df["nGear"] = car_df["n_gear"].astype(int)
-        car_df["RPM"] = car_df["rpm"].astype(float)
-        car_df["DRS"] = car_df["drs"].astype(int)
+        car_df["Speed"] = pd.to_numeric(car_df["speed"], errors="coerce").fillna(0.0).astype(float)
+        car_df["Throttle"] = pd.to_numeric(car_df["throttle"], errors="coerce").fillna(0.0).astype(float)
+        brake_num = pd.to_numeric(car_df["brake"], errors="coerce").fillna(0.0)
+        car_df["Brake"] = np.where(brake_num > 0, 100.0, 0.0)
+        car_df["nGear"] = pd.to_numeric(car_df["n_gear"], errors="coerce").fillna(0).astype(int)
+        car_df["RPM"] = pd.to_numeric(car_df["rpm"], errors="coerce").fillna(0.0).astype(float) if "rpm" in car_df else 0.0
+        car_df["DRS"] = pd.to_numeric(car_df["drs"], errors="coerce").fillna(0).astype(int) if "drs" in car_df else 0
 
         # Scale distance so total distance matches Silverstone lap length (~5891m)
         max_dist = car_df["Distance"].iloc[-1]

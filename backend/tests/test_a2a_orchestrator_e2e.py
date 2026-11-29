@@ -298,3 +298,38 @@ def test_e2e_era_refusal_and_invalid_corner(client, auth_header):
         or any("Turn 99" in str(e[1]) or "18 turns" in str(e[1]) or "unrecognized" in str(e[1]).lower() for e in events_invalid)
     )
     assert has_error_or_explanation, f"Expected clear error feedback, got {events_invalid}"
+
+
+def test_e2e_telemetry_miss_falls_back_to_research_agent(client, auth_header, monkeypatch):
+    """
+    When OpenF1 telemetry is unavailable for a full-lap request, orchestrator delegates
+    cleanly to ResearchAgent + PresentationAgent (WebIntelligenceCard) rather than
+    terminating with only a raw error.
+    """
+    from backend.app.a2a.client import get_a2a_client
+
+    a2a = get_a2a_client()
+
+    async def fake_compare_lap(**kwargs):
+        return {"success": False, "error": "Simulated unavailable OpenF1 session"}
+
+    monkeypatch.setattr(a2a, "compare_lap", fake_compare_lap)
+
+    res = client.post(
+        "/api/chat/stream",
+        json={"message": "Overlay Verstappen vs Norris full lap at 2026 Italian GP Qualifying"},
+        headers=auth_header,
+    )
+    assert res.status_code == 200
+    events = parse_sse_events(res.text)
+    event_types = [e[0] for e in events]
+
+    assert "done" in event_types
+    assert "error" not in event_types
+    chart_event = next(e[1] for e in events if e[0] == "chart")
+    assert chart_event["viz_type"] == "web_intelligence_card"
+    trace_event = next(e[1] for e in events if e[0] == "trace")
+    assert trace_event["data_domain"] == "research"
+    hop_agents = [h["agent_name"] for h in trace_event.get("a2a_hops", [])]
+    assert "ResearchAgent" in hop_agents
+    assert "PresentationAgent" in hop_agents

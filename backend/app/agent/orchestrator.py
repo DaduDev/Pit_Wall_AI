@@ -34,6 +34,7 @@ from backend.app.config import settings, build_thinking_config, is_unsupported_t
 from backend.app.llm import stream_with_failover, get_active_provider_hint
 from backend.app.agent.prompts.system import RACE_ENGINEER_SYSTEM_PROMPT
 from backend.app.a2a.client import A2AClient, get_a2a_client
+from backend.app.data.circuit_corners import get_circuit_corner_engine
 from backend.app.chat.session import ConversationSession
 from backend.app.chat.streaming import (
     sse_message,
@@ -427,11 +428,14 @@ class RaceEngineerOrchestrator:
         default_gp: str = "Monza",
         default_key: str = "monza",
         session: Optional[ConversationSession] = None,
+        year: Optional[int] = None,
     ) -> Tuple[str, str]:
         """
-        Resolves circuit from user query.
-        NEVER inherits last_circuit from previous turn if the user query explicitly mentions
-        any circuit, country, demonym, city, or Grand Prix.
+        Resolves circuit from user query dynamically:
+        1. Curated alias map
+        2. DuckDB historical circuits table (77+ circuits)
+        3. Dynamic OpenF1 session lookup for newer tracks (when year >= 2023)
+        4. Session inheritance ONLY if query has no explicit GP/circuit mention
         """
         q = query.lower()
 
@@ -440,10 +444,41 @@ class RaceEngineerOrchestrator:
             if re.search(rf"\b{re.escape(alias)}\b", q):
                 return ORCHESTRATOR_CIRCUIT_MAP[alias]
 
-        # 2. Check if the query explicitly mentions a Grand Prix or circuit we couldn't match
+        # 2. Match against DuckDB historical circuits dynamically (exact token boundary on location/country/ref)
+        try:
+            from backend.app.data.entity_resolver import EntityResolver
+            circuits = EntityResolver()._ensure_circuits_loaded()
+            for circ in circuits:
+                for field in ("location", "country", "circuitRef"):
+                    val = str(circ.get(field) or "").strip().lower()
+                    if len(val) >= 4 and re.search(rf"\b{re.escape(val)}\b", q):
+                        label = str(circ.get("location") or circ.get("name") or val.title())
+                        slug = str(circ.get("circuitRef") or val.replace(" ", "_"))
+                        return label, slug
+        except Exception:
+            pass
+
+        # 3. Extract explicit unknown circuit mention ('turn 5 of <Circuit>', 'at <Circuit> GP')
+        m_explicit = re.search(
+            r"\b(?:of|at|in)\s+([a-z][a-z\s\-]{2,24}?)(?=\s+(?:gp|grand\s+prix|in\s+\d{4}|during|\d{4})\b|\?|$)",
+            q,
+        )
+        explicit_place = m_explicit.group(1).strip() if m_explicit else ""
+        non_circuit_words = {
+            "the", "turn", "corner", "lap", "qualifying", "race", "sprint",
+            "season", "practice", "fp1", "fp2", "fp3", "q1", "q2", "q3", "f1", "formula 1",
+        }
+        if explicit_place and explicit_place not in non_circuit_words:
+            info = get_circuit_corner_engine().get_circuit_info(explicit_place, year=year)
+            if info:
+                return str(info["name"]), str(info["slug"])
+            if any(w in q for w in [" gp", "grand prix", "circuit", "autodromo", "autódromo"]) or re.search(r"\bof\s+[a-z]", q):
+                return explicit_place.title(), re.sub(r"[^a-z0-9]+", "_", explicit_place).strip("_")
+
+        # 4. Check if the query explicitly mentions a Grand Prix or circuit we couldn't match
         has_gp_mention = any(w in q for w in [" gp", "grand prix", "circuit", "autodromo", "autódromo"])
 
-        # 3. Inherit from session ONLY if user query has NO circuit or GP reference
+        # 5. Inherit from session ONLY if user query has NO circuit or GP reference
         if not has_gp_mention and session and hasattr(session, "last_entities") and session.last_entities:
             if session.last_entities.grand_prix:
                 inherited_gp = session.last_entities.grand_prix
@@ -462,13 +497,62 @@ class RaceEngineerOrchestrator:
         "sainz": "SAI", "sai": "SAI", "carlos": "SAI",
         "russell": "RUS", "rus": "RUS", "george": "RUS",
         "perez": "PER", "per": "PER", "checo": "PER",
+        "antonelli": "ANT", "kimi antonelli": "ANT", "ant": "ANT",
+        "bearman": "BEA", "oliver bearman": "BEA", "bea": "BEA",
+        "hadjar": "HAD", "isack hadjar": "HAD", "had": "HAD",
+        "bortoleto": "BOR", "gabriel bortoleto": "BOR", "bor": "BOR",
+        "lawson": "LAW", "liam lawson": "LAW", "law": "LAW",
+        "doohan": "DOO", "jack doohan": "DOO", "doo": "DOO",
+        "colapinto": "COL", "franco colapinto": "COL", "col": "COL",
+        "tsunoda": "TSU", "yuki tsunoda": "TSU", "tsu": "TSU",
+        "albon": "ALB", "alex albon": "ALB", "alb": "ALB",
+        "gasly": "GAS", "pierre gasly": "GAS", "gas": "GAS",
+        "ocon": "OCO", "esteban ocon": "OCO", "oco": "OCO",
+        "stroll": "STR", "lance stroll": "STR", "str": "STR",
+        "hulkenberg": "HUL", "nico hulkenberg": "HUL", "hul": "HUL",
+        "bottas": "BOT", "valtteri bottas": "BOT", "bot": "BOT",
+        "zhou": "ZHO", "zho": "ZHO",
+        "magnussen": "MAG", "kevin magnussen": "MAG", "mag": "MAG",
+        "ricciardo": "RIC", "daniel ricciardo": "RIC", "ric": "RIC",
     }
+    _MODERN_DRIVERS_CACHE: Optional[Dict[str, str]] = None
+
+    def _get_known_drivers_map(self) -> Dict[str, str]:
+        """Return modern driver surname/code lookup merged dynamically from DuckDB (2018+ active)."""
+        cls = type(self)
+        if cls._MODERN_DRIVERS_CACHE is not None:
+            return cls._MODERN_DRIVERS_CACHE
+        merged = dict(self._KNOWN_DRIVERS)
+        try:
+            from backend.app.data.duckdb_manager import get_duckdb_manager
+            conn = get_duckdb_manager().get_connection()
+            rows = conn.execute(
+                """
+                SELECT DISTINCT d.surname, d.code
+                FROM drivers d
+                JOIN results res ON d.driverId = res.driverId
+                JOIN races r ON res.raceId = r.raceId
+                WHERE r.year >= 2018 AND d.code IS NOT NULL AND d.surname IS NOT NULL
+                """
+            ).fetchall()
+            stop_codes = {"for", "and", "the", "are", "was", "who", "can", "per", "gas", "law", "fit", "ait", "ant"}
+            for surname, code in rows:
+                c_up = str(code).strip().upper()
+                s_low = str(surname).strip().lower()
+                if c_up and len(s_low) >= 4:
+                    merged.setdefault(s_low, c_up)
+                if len(c_up) == 3 and c_up.lower() not in stop_codes:
+                    merged.setdefault(c_up.lower(), c_up)
+        except Exception:
+            pass
+        cls._MODERN_DRIVERS_CACHE = merged
+        return merged
 
     def _extract_drivers_in_order(self, q: str) -> List[str]:
         """Extract driver codes in the order they appear in the query text."""
         hits: List[Tuple[int, str]] = []
-        for name, code in self._KNOWN_DRIVERS.items():
-            m = re.search(rf"\b{name}\b", q)
+        for name, code in self._get_known_drivers_map().items():
+            m = re.search(rf"\b{re.escape(name)}\b", q)
             if m:
                 hits.append((m.start(), code))
         hits.sort(key=lambda item: item[0])
@@ -477,6 +561,17 @@ class RaceEngineerOrchestrator:
             if code not in ordered:
                 ordered.append(code)
         return ordered
+
+    def _has_explicit_corner_mention(self, query: str, circuit_key: Optional[str] = None) -> bool:
+        """Check dynamically via CircuitCornerEngine whether query names a specific corner or Turn."""
+        return (
+            get_circuit_corner_engine().find_corner_in_query(
+                query,
+                circuit_query=circuit_key,
+                extract_unknown_phrase=False,
+            )
+            is not None
+        )
 
     def _parse_tyre_stint_intent(
         self,
@@ -502,13 +597,7 @@ class RaceEngineerOrchestrator:
             return None
 
         # Exclude if it's explicitly a corner comparison without strategy context
-        has_corner = any(
-            c in q for c in [
-                "copse", "eau rouge", "130r", "parabolica", "la source", "variante",
-                "turn 1", "turn 2", "turn 3", "turn 4", "turn 5", "turn 6", "turn 7",
-                "turn 8", "turn 9", "turn 10", "turn 11", "turn 12", "turn 13", "turn 14", "turn 15"
-            ]
-        )
+        has_corner = self._has_explicit_corner_mention(q)
         if has_corner and not any(kw in q for kw in ["stint", "tyre", "tire", "degradation", "race pace"]):
             return None
 
@@ -566,13 +655,7 @@ class RaceEngineerOrchestrator:
             "overlay",
         ]
         has_full_lap_kw = any(kw in q for kw in full_lap_keywords)
-        has_corner = any(
-            c in q for c in [
-                "copse", "eau rouge", "130r", "parabolica", "la source", "variante",
-                "turn 1", "turn 2", "turn 3", "turn 4", "turn 5", "turn 6", "turn 7",
-                "turn 8", "turn 9", "turn 10", "turn 11", "turn 12", "turn 13", "turn 14", "turn 15"
-            ]
-        )
+        has_corner = self._has_explicit_corner_mention(q)
         if has_corner and not any(kw in q for kw in ["full lap", "full-lap", "entire lap", "whole lap"]):
             return None
 
@@ -629,29 +712,12 @@ class RaceEngineerOrchestrator:
         session: Optional[ConversationSession] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        Parses user intent for corner telemetry comparison.
-        Matches famous corners (Copse, Eau Rouge, 130R, Parabolica, etc.) or turn numbers.
-        Inherits drivers/circuit/year from session across multi-turn conversation.
+        Parses user intent for corner telemetry comparison across ANY corner name or Turn number.
+        If 0 or 1 drivers are named alongside an explicit corner speed/comparison question
+        (e.g. 'who is faster in 2026 in turn 5 of suzuka'), routes with AUTO_P1/AUTO_P2 placeholders
+        so TelemetryAgent resolves the fastest session drivers dynamically (with ResearchAgent fallback).
         """
         q = user_query.lower()
-
-        matched_drivers = self._extract_drivers_in_order(q)
-
-        if session and hasattr(session, "last_entities") and session.last_entities:
-            last_drivers = session.last_entities.drivers or []
-            for d in last_drivers:
-                if len(matched_drivers) < 2 and d not in matched_drivers:
-                    matched_drivers.append(d)
-
-        if len(matched_drivers) < 2:
-            return None
-
-        circuit_found, circuit_key = self._extract_circuit_and_key(
-            q,
-            default_gp="Silverstone",
-            default_key="silverstone",
-            session=session,
-        )
 
         m_year = re.search(r"\b(19\d\d|20\d\d)\b", q)
         if m_year:
@@ -661,59 +727,79 @@ class RaceEngineerOrchestrator:
         else:
             year_found = 2024
 
-        corner_found = None
-        if "copse" in q:
-            corner_found = "Copse"
-        elif "eau rouge" in q:
-            corner_found = "Eau Rouge"
-        elif "130r" in q:
-            corner_found = "130R"
-        elif "parabolica" in q:
-            corner_found = "Parabolica"
-        elif "la source" in q:
-            corner_found = "La Source"
-        elif "variante del rettifilo" in q:
-            corner_found = "Variante del Rettifilo"
-        elif "senna s" in q:
-            corner_found = "Senna S"
-        else:
-            m_turn = re.search(r"turn\s*(\d+)", q)
-            if m_turn:
-                corner_found = f"Turn {m_turn.group(1)}"
+        circuit_found, circuit_key = self._extract_circuit_and_key(
+            q,
+            default_gp="Silverstone",
+            default_key="silverstone",
+            session=session,
+            year=year_found,
+        )
 
-        marquee_corners = {
-            "suzuka": "130R",
-            "monza": "Turn 1",
-            "spa": "Eau Rouge",
-            "silverstone": "Copse",
-            "interlagos": "Turn 1",
-            "red_bull_ring": "Turn 1",
-            "zandvoort": "Turn 1",
-        }
+        corner_engine = get_circuit_corner_engine()
+        corner_found = corner_engine.find_corner_in_query(user_query, circuit_query=circuit_key)
+
+        matched_drivers = self._extract_drivers_in_order(q)
+        if session and hasattr(session, "last_entities") and session.last_entities:
+            last_drivers = session.last_entities.drivers or []
+            for d in last_drivers:
+                if len(matched_drivers) < 2 and d not in matched_drivers:
+                    matched_drivers.append(d)
+
+        speed_or_corner_intent = any(
+            w in q
+            for w in [
+                "faster", "fastest", "quicker", "quickest", "speed", "braking", "brake",
+                "throttle", "gear", "telemetry", "delta", "apex", "compare", "vs", "versus",
+            ]
+        )
+
+        if len(matched_drivers) < 2:
+            # Without 2 drivers, only claim the query if user asked an explicit corner performance question
+            if not (corner_found is not None and speed_or_corner_intent):
+                return None
+            if len(matched_drivers) == 1:
+                driver1, driver2 = matched_drivers[0], "AUTO_RIVAL"
+            else:
+                driver1, driver2 = "AUTO_P1", "AUTO_P2"
+        else:
+            driver1, driver2 = matched_drivers[0], matched_drivers[1]
 
         has_corner_or_telemetry_concept = (
             corner_found is not None
-            or any(w in q for w in ["telemetry", "corner", "turn", "faster through", "delta", "braking", "speed", "compare", "vs", "versus", "what about"])
+            or speed_or_corner_intent
+            or any(w in q for w in ["corner", "turn", "faster through", "what about"])
         )
 
         if not corner_found:
-            if circuit_key in marquee_corners:
-                corner_found = marquee_corners[circuit_key]
-            elif session and hasattr(session, "last_entities") and session.last_entities and session.last_entities.corner:
-                corner_found = session.last_entities.corner
-            else:
-                corner_found = "Copse"
+            last_corner = (
+                session.last_entities.corner
+                if (session and hasattr(session, "last_entities") and session.last_entities)
+                else None
+            )
+            corner_found = corner_engine.resolve_default_corner(circuit_key, fallback=last_corner)
 
         if not has_corner_or_telemetry_concept:
             return None
 
+        session_type = "Qualifying"
+        if re.search(r"\brace\b", q):
+            session_type = "Race"
+        elif "sprint" in q:
+            session_type = "Sprint"
+        elif "fp1" in q:
+            session_type = "FP1"
+        elif "fp2" in q:
+            session_type = "FP2"
+        elif "fp3" in q:
+            session_type = "FP3"
+
         return {
-            "driver1": matched_drivers[0],
-            "driver2": matched_drivers[1],
+            "driver1": driver1,
+            "driver2": driver2,
             "corner": corner_found,
             "grand_prix": circuit_found,
             "year": year_found,
-            "session_type": "Qualifying",
+            "session_type": session_type,
         }
 
     def _parse_research_intent(self, user_query: str) -> bool:
@@ -726,6 +812,27 @@ class RaceEngineerOrchestrator:
             "why was", "why did", "protest", "disqualified", "disqualification",
         ]
         return any(kw in q for kw in research_keywords)
+
+    def _build_gp_sql_filter(self, gp_name: str, alias: str = "") -> str:
+        """Build SQL predicate matching grand_prix, circuit, location, country, or circuit_ref."""
+        prefix = f"{alias}." if alias else ""
+        gp_clean = re.sub(r"[^a-z0-9\s\-]", "", (gp_name or "").strip().lower()).strip()
+        if not gp_clean:
+            return "1=1"
+        if any(b in gp_clean for b in ("brazil", "interlagos", "sao paulo", "são paulo")):
+            return (
+                f"(lower({prefix}grand_prix) LIKE '%brazil%' "
+                f"OR lower({prefix}grand_prix) LIKE '%são paulo%' "
+                f"OR lower({prefix}circuit_country) = 'brazil' "
+                f"OR lower({prefix}circuit_ref) = 'interlagos')"
+            )
+        return (
+            f"(lower({prefix}grand_prix) LIKE '%{gp_clean}%' "
+            f"OR lower({prefix}circuit) LIKE '%{gp_clean}%' "
+            f"OR lower({prefix}circuit_country) LIKE '%{gp_clean}%' "
+            f"OR lower({prefix}circuit_location) LIKE '%{gp_clean}%' "
+            f"OR lower({prefix}circuit_ref) LIKE '%{gp_clean}%')"
+        )
 
     def _fallback_generate_sql(self, user_query: str) -> Optional[str]:
         """Deterministic SQL generator for standard historical queries to guarantee 100% test reliability."""
@@ -763,10 +870,7 @@ class RaceEngineerOrchestrator:
         m_win = re.search(r"who won (?:the )?(\d{4})\s+([a-zA-Z\s]+?)(?:gp|grand prix)?(?:\?|$)", q)
         if m_win:
             year, gp = m_win.group(1), m_win.group(2).strip().lower()
-            if any(b in gp for b in ["brazil", "interlagos", "sao paulo", "são paulo"]):
-                gp_filter = "(lower(grand_prix) LIKE '%brazil%' OR lower(grand_prix) LIKE '%são paulo%' OR lower(circuit_country) = 'brazil')"
-            else:
-                gp_filter = f"(lower(grand_prix) LIKE '%{gp}%' OR lower(circuit_country) LIKE '%{gp}%')"
+            gp_filter = self._build_gp_sql_filter(gp)
             return f"SELECT year, round, grand_prix, driver_name, driver_code, surname, constructor, position, points, finish_time FROM v_race_results WHERE year = {year} AND {gp_filter} AND position = 1;"
 
         m_res = re.search(r"(?:(\d{4})\s+([a-zA-Z\s]+?)|([a-zA-Z\s]+?)\s+(\d{4}))\s*(?:race\s+results|results|grand prix|gp)?$", q)
@@ -774,10 +878,7 @@ class RaceEngineerOrchestrator:
             year = m_res.group(1) or m_res.group(4)
             gp = (m_res.group(2) or m_res.group(3) or "").strip().lower()
             if gp and year:
-                if any(b in gp for b in ["brazil", "interlagos", "sao paulo", "são paulo"]):
-                    gp_filter = "(lower(grand_prix) LIKE '%brazil%' OR lower(grand_prix) LIKE '%são paulo%' OR lower(circuit_country) = 'brazil')"
-                else:
-                    gp_filter = f"(lower(grand_prix) LIKE '%{gp}%' OR lower(circuit_country) LIKE '%{gp}%')"
+                gp_filter = self._build_gp_sql_filter(gp)
                 return f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, points, finish_time, grid, status FROM v_race_results WHERE year = {year} AND {gp_filter} ORDER BY position ASC LIMIT 15;"
 
         if "hamilton" in q and "podium" in q:
@@ -865,6 +966,114 @@ class RaceEngineerOrchestrator:
             }
 
         return None
+
+    async def _stream_research_response(
+        self,
+        user_message: str,
+        session: ConversationSession,
+        fallback_reason: Optional[str] = None,
+        outcome: Optional[Dict[str, bool]] = None,
+    ) -> AsyncGenerator[str, None]:
+        """
+        Delegate a query to ResearchAgent + PresentationAgent and stream its SSE events.
+        Used both for explicit research inquiries and as an intelligent fallback when
+        DuckDB/OpenF1 cannot return primary data. Marks outcome['handled'] = True when
+        ResearchAgent succeeds so fallback callers do not emit an error afterwards.
+        """
+        status_msg = (
+            "Primary telemetry/data unavailable — consulting Research Agent for verified session details..."
+            if fallback_reason
+            else "Consulting Research Agent with Google Search Grounding..."
+        )
+        yield format_status_event("consulting_research", status_msg)
+        res_research = await self.a2a.query_research(query=user_message)
+
+        if res_research.get("success") and res_research.get("dataset_id"):
+            if outcome is not None:
+                outcome["handled"] = True
+            dataset_id = res_research["dataset_id"]
+            viz_res = await self.a2a.render_viz(
+                dataset_id=dataset_id,
+                user_query=user_message,
+                domain="research",
+                summary=res_research.get("summary", ""),
+            )
+
+            hops = self.a2a.get_hops()
+            research_provider = (
+                res_research.get("trace", {}).get("provider")
+                or res_research.get("provider")
+                or ("gemini" if res_research.get("grounded") else "ollama_fallback")
+            )
+            research_notes_map = {
+                "cache": "Cached Search Grounding.",
+                "gemini": "Verified via ResearchAgent with Google Search Grounding.",
+                "groq_fallback": "Generated via Groq Cloud Fallback — No Live Search.",
+                "openrouter_fallback": "Generated via OpenRouter Free Fallback — No Live Search.",
+                "ollama_fallback": "Generated via Local Ollama Fallback — Offline Model.",
+            }
+            research_notes = research_notes_map.get(
+                research_provider,
+                "Verified via ResearchAgent." if res_research.get("grounded") else "Generated via fallback model (no live search).",
+            )
+            if fallback_reason:
+                research_notes = f"Fallback after data miss ({fallback_reason}). {research_notes}"
+
+            trace_payload = {
+                "data_domain": "research",
+                "provider": research_provider,
+                "confidence": 1.0 if res_research.get("grounded") else 0.7,
+                "dataset_id": dataset_id,
+                "a2a_hops": hops,
+                "grounding_sources": res_research.get("sources", []),
+                "grounded": res_research.get("grounded", False),
+                "notes": research_notes,
+            }
+            yield format_trace_event(**trace_payload)
+
+            web_card = viz_res.get("web_intelligence_card") or viz_res.get("web_card") or viz_res
+            web_title = web_card.get("title") or user_message
+            yield format_chart_event(
+                chart_type="web_intelligence_card",
+                viz_type="web_intelligence_card",
+                title=web_title,
+                spec=viz_res,
+                web_intelligence_card=web_card,
+                caption=web_title,
+                metadata=viz_res.get("metadata"),
+            )
+
+            yield format_status_event("analyzing_results", "Research card generated — Engineer delivering debrief...")
+
+            summary_text = res_research.get("summary", "")
+            fallback_prefix = ""
+            if fallback_reason:
+                fallback_prefix = (
+                    f"Primary Telemetry/Data Note: {fallback_reason}\n"
+                    "- Clearly note upfront in 1 short phrase that raw telemetry/database records were unavailable, then summarize the verified findings.\n"
+                )
+            prompt = (
+                f"User Question: '{user_message}'\n"
+                f"Grounded Research Findings:\n{summary_text}\n\n"
+                "Instructions:\n"
+                f"{fallback_prefix}"
+                "- Deliver a concise, authoritative 2 to 3 sentence pit-wall debrief on the topic.\n"
+                "- State verified facts from the findings. Never invent telemetry numbers or lap traces."
+            )
+            engineer_text = ""
+            async for chunk in self._stream_commentary_helper(prompt, summary_text, session):
+                yield format_text_event(chunk)
+                engineer_text += chunk
+
+            session.add_user_message(user_message)
+            session.add_assistant_message(engineer_text)
+            session.update_entities(tool="research")
+            return
+
+        if not fallback_reason:
+            err_msg = res_research.get("error") or "Research inquiry could not be completed."
+            yield format_error_event("RESEARCH_ERROR", err_msg)
+            yield format_text_event(f"Copy that. We were unable to retrieve verified sources for this inquiry: {err_msg}")
 
     async def stream_query(
         self,
@@ -965,86 +1174,9 @@ class RaceEngineerOrchestrator:
             # ROUTE 0: Web Research & Incident Inquiries
             # ==========================================
             if self._parse_research_intent(user_message):
-                yield format_status_event("consulting_research", "Consulting Research Agent with Google Search Grounding...")
-                res_research = await self.a2a.query_research(query=user_message)
-
-                if res_research.get("success") and res_research.get("dataset_id"):
-                    dataset_id = res_research["dataset_id"]
-                    viz_res = await self.a2a.render_viz(
-                        dataset_id=dataset_id,
-                        user_query=user_message,
-                        domain="research",
-                        summary=res_research.get("summary", ""),
-                    )
-
-                    # 1. Trace Event
-                    hops = self.a2a.get_hops()
-                    research_provider = (
-                        res_research.get("trace", {}).get("provider")
-                        or res_research.get("provider")
-                        or ("gemini" if res_research.get("grounded") else "ollama_fallback")
-                    )
-                    research_notes_map = {
-                        "cache": "Cached Search Grounding.",
-                        "gemini": "Verified via ResearchAgent with Google Search Grounding.",
-                        "groq_fallback": "Generated via Groq Cloud Fallback — No Live Search.",
-                        "openrouter_fallback": "Generated via OpenRouter Free Fallback — No Live Search.",
-                        "ollama_fallback": "Generated via Local Ollama Fallback — Offline Model.",
-                    }
-                    research_notes = research_notes_map.get(
-                        research_provider,
-                        "Verified via ResearchAgent." if res_research.get("grounded") else "Generated via fallback model (no live search).",
-                    )
-                    trace_payload = {
-                        "data_domain": "research",
-                        "provider": research_provider,
-                        "confidence": 1.0 if res_research.get("grounded") else 0.7,
-                        "dataset_id": dataset_id,
-                        "a2a_hops": hops,
-                        "grounding_sources": res_research.get("sources", []),
-                        "grounded": res_research.get("grounded", False),
-                        "notes": research_notes,
-                    }
-                    yield format_trace_event(**trace_payload)
-
-                    # 2. Chart Event (Web Intelligence Card)
-                    web_card = viz_res.get("web_intelligence_card") or viz_res.get("web_card") or viz_res
-                    web_title = web_card.get("title") or user_message
-                    yield format_chart_event(
-                        chart_type="web_intelligence_card",
-                        viz_type="web_intelligence_card",
-                        title=web_title,
-                        spec=viz_res,
-                        web_intelligence_card=web_card,
-                        caption=web_title,
-                        metadata=viz_res.get("metadata"),
-                    )
-
-                    yield format_status_event("analyzing_results", "Research card generated — Engineer delivering debrief...")
-
-                    # 3. Stream Text Commentary
-                    summary_text = res_research.get("summary", "")
-                    prompt = (
-                        f"User Question: '{user_message}'\n"
-                        f"Grounded Research Findings:\n{summary_text}\n\n"
-                        "Instructions:\n"
-                        "- Deliver a concise, authoritative 2 to 3 sentence pit-wall debrief on the incident/topic.\n"
-                        "- State verified facts from the findings. Never invent details."
-                    )
-                    engineer_text = ""
-                    async for chunk in self._stream_commentary_helper(prompt, summary_text, session):
-                        yield format_text_event(chunk)
-                        engineer_text += chunk
-
-                    session.add_user_message(user_message)
-                    session.add_assistant_message(engineer_text)
-                    session.update_entities(tool="research")
-                    return
-                else:
-                    err_msg = res_research.get("error") or "Research inquiry could not be completed."
-                    yield format_error_event("RESEARCH_ERROR", err_msg)
-                    yield format_text_event(f"Copy that. We were unable to retrieve verified sources for this inquiry: {err_msg}")
-                    return
+                async for ev in self._stream_research_response(user_message, session):
+                    yield ev
+                return
 
             # ==========================================
             # ROUTE 1: Tyre Stint Degradation & Strategy
@@ -1083,14 +1215,14 @@ class RaceEngineerOrchestrator:
                     )
                     yield format_status_event("era_boundary", era_msg)
 
-                    gp_clean = stint_intent['grand_prix'].lower()
+                    gp_filter = self._build_gp_sql_filter(stint_intent["grand_prix"], alias="p")
                     sql = (
-                        f"SELECT p.year, p.grand_prix, p.stop, p.lap, p.duration_seconds, "
+                        f"SELECT p.year, p.grand_prix, p.stop, p.lap, p.duration, p.duration_ms, "
                         f"p.driver_name, p.driver_code, p.constructor "
                         f"FROM v_pit_stops p "
                         f"WHERE p.year = {stint_intent['year']} "
-                        f"AND (lower(p.grand_prix) LIKE '%{gp_clean}%' OR lower(p.circuit_country) LIKE '%{gp_clean}%') "
-                        f"ORDER BY p.lap ASC, p.duration_seconds ASC LIMIT 15;"
+                        f"AND {gp_filter} "
+                        f"ORDER BY p.lap ASC, p.duration_ms ASC LIMIT 15;"
                     )
                     hist_res = await self.a2a.query_historical(sql=sql, chart_title=f"{stint_intent['year']} {stint_intent['grand_prix']} Pit Stops")
 
@@ -1152,6 +1284,13 @@ class RaceEngineerOrchestrator:
 
                 if not stint_res.get("success"):
                     err_msg = stint_res.get("error") or "Tyre stint analysis failed."
+                    fb_state: Dict[str, bool] = {"handled": False}
+                    async for ev in self._stream_research_response(
+                        user_message, session, fallback_reason=err_msg, outcome=fb_state
+                    ):
+                        yield ev
+                    if fb_state["handled"]:
+                        return
                     yield format_error_event("STRATEGY_ERROR", err_msg)
                     yield format_text_event(f"Tyre strategy error: {err_msg}")
                     return
@@ -1261,12 +1400,12 @@ class RaceEngineerOrchestrator:
                     )
                     yield format_status_event("era_boundary", era_msg)
 
-                    gp_clean = full_lap_intent['grand_prix'].lower()
+                    gp_filter = self._build_gp_sql_filter(full_lap_intent["grand_prix"])
                     sql = (
                         f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, points, finish_time, grid, status "
                         f"FROM v_race_results "
                         f"WHERE year = {full_lap_intent['year']} "
-                        f"AND (lower(grand_prix) LIKE '%{gp_clean}%' OR lower(circuit_country) LIKE '%{gp_clean}%') "
+                        f"AND {gp_filter} "
                         f"ORDER BY position ASC LIMIT 15;"
                     )
                     hist_res = await self.a2a.query_historical(sql=sql, chart_title=f"{full_lap_intent['year']} {full_lap_intent['grand_prix']} Results")
@@ -1329,6 +1468,13 @@ class RaceEngineerOrchestrator:
 
                 if not lap_res.get("success"):
                     err_msg = lap_res.get("error") or "Full lap comparison failed."
+                    fb_state = {"handled": False}
+                    async for ev in self._stream_research_response(
+                        user_message, session, fallback_reason=err_msg, outcome=fb_state
+                    ):
+                        yield ev
+                    if fb_state["handled"]:
+                        return
                     yield format_error_event("TELEMETRY_ERROR", err_msg)
                     yield format_text_event(f"Full-lap telemetry error: {err_msg}")
                     return
@@ -1453,23 +1599,70 @@ class RaceEngineerOrchestrator:
                     )
                     yield format_status_event("era_boundary", era_msg)
 
-                    gp_clean = corner_intent['grand_prix'].lower()
-                    sql = (
-                        f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, points, finish_time, grid, status "
-                        f"FROM v_race_results "
-                        f"WHERE year = {corner_intent['year']} "
-                        f"AND (lower(grand_prix) LIKE '%{gp_clean}%' OR lower(circuit_country) LIKE '%{gp_clean}%' OR lower(grand_prix) LIKE '%são paulo%' OR lower(grand_prix) LIKE '%brazil%') "
-                        f"ORDER BY position ASC LIMIT 15;"
+                    q_lower = user_message.lower()
+                    gp_filter = self._build_gp_sql_filter(corner_intent["grand_prix"])
+                    is_speed_question = any(
+                        w in q_lower for w in ("fastest", "faster", "quicker", "quickest", "speed", "pole", "qualifying")
                     )
-                    hist_res = await self.a2a.query_historical(sql=sql, chart_title=f"{corner_intent['year']} {corner_intent['grand_prix']} Results")
+                    if is_speed_question and any(w in q_lower for w in ("pole", "qualifying")):
+                        sql = (
+                            f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, q1, q2, q3 "
+                            f"FROM v_qualifying "
+                            f"WHERE year = {corner_intent['year']} "
+                            f"AND {gp_filter} "
+                            f"ORDER BY position ASC LIMIT 15;"
+                        )
+                        chart_title = f"{corner_intent['year']} {corner_intent['grand_prix']} Qualifying Pace"
+                    elif is_speed_question:
+                        sql = (
+                            f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, "
+                            f"fastestLapTime AS fastest_lap, fastestLapSpeed AS fastest_lap_kph, finish_time, points "
+                            f"FROM v_race_results "
+                            f"WHERE year = {corner_intent['year']} "
+                            f"AND {gp_filter} "
+                            f"ORDER BY fastestLapSpeed DESC NULLS LAST, position ASC LIMIT 15;"
+                        )
+                        chart_title = f"{corner_intent['year']} {corner_intent['grand_prix']} Fastest Laps & Classification"
+                    else:
+                        sql = (
+                            f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, points, finish_time, grid, status "
+                            f"FROM v_race_results "
+                            f"WHERE year = {corner_intent['year']} "
+                            f"AND {gp_filter} "
+                            f"ORDER BY position ASC LIMIT 15;"
+                        )
+                        chart_title = f"{corner_intent['year']} {corner_intent['grand_prix']} Results"
+
+                    hist_res = await self.a2a.query_historical(sql=sql, chart_title=chart_title)
 
                     if hist_res.get("success") and hist_res.get("dataset_id"):
                         viz_res = await self.a2a.render_viz(
                             dataset_id=hist_res["dataset_id"],
                             user_query=user_message,
                             domain="historical_sql",
-                            summary=f"{corner_intent['year']} {corner_intent['grand_prix']} Results",
+                            summary=chart_title,
                         )
+
+                        research_summary = ""
+                        research_sources: List[Dict[str, Any]] = []
+                        if is_speed_question:
+                            try:
+                                yield format_status_event(
+                                    "consulting_research",
+                                    f"Checking web records for {corner_intent['year']} {corner_intent['grand_prix']} ({corner_intent['corner']})...",
+                                )
+                                res_research = await self.a2a.query_research(
+                                    query=(
+                                        f"{corner_intent['year']} {corner_intent['grand_prix']} Grand Prix "
+                                        f"{corner_intent['corner']} speed trap qualifying fastest driver telemetry"
+                                    )
+                                )
+                                if res_research.get("success"):
+                                    research_summary = res_research.get("summary", "") or ""
+                                    research_sources = res_research.get("sources", []) or []
+                            except Exception:
+                                pass
+
                         hops = self.a2a.get_hops()
                         yield format_trace_event(
                             data_domain="historical",
@@ -1479,37 +1672,61 @@ class RaceEngineerOrchestrator:
                             row_count=hist_res.get("row_count"),
                             dataset_id=hist_res["dataset_id"],
                             a2a_hops=hops,
-                            notes=f"Telemetry unavailable for pre-2023 ({corner_intent['year']}). Retrieved official race results from DuckDB.",
+                            grounding_sources=research_sources,
+                            notes=f"Telemetry unavailable for pre-2023 ({corner_intent['year']}). Retrieved verified fastest-lap/classification data from DuckDB.",
                         )
                         hist_chart_kwargs = self._build_historical_chart_kwargs(
                             viz_res,
-                            fallback_title=f"{corner_intent['year']} {corner_intent['grand_prix']} Results",
+                            fallback_title=chart_title,
                         )
                         if hist_chart_kwargs:
                             yield format_chart_event(**hist_chart_kwargs)
 
                         explanation = (
-                            f"⚠️ **Telemetry Era Boundary Notice**: Free high-frequency car sensor telemetry (ECU speed, throttle, brake, gear) "
-                            f"is digitally available for **2023–present** via OpenF1. For the **{corner_intent['year']} {corner_intent['grand_prix']}**, "
-                            f"car sensor telemetry is not available, but official race classifications and timings from our historical database are plotted on your stage:\n\n"
+                            f"⚠️ **Telemetry Era Boundary Notice**: High-frequency car sensor telemetry (per-corner ECU speed, throttle, brake) "
+                            f"is digitally available for **2023–present** via OpenF1, so exact per-corner sensor traces for **{corner_intent['corner']}** in **{corner_intent['year']}** are not recorded in OpenF1.\n\n"
                         )
                         yield format_text_event(explanation)
-                        fb_text = hist_res.get("summary", "Official race results retrieved.")
-                        yield format_text_event(fb_text)
 
+                        fb_text = hist_res.get("summary", "Official historical timings retrieved.")
+                        if research_summary:
+                            fb_text = f"{fb_text}\n\n{research_summary}"
+                        prompt = (
+                            f"User Question: '{user_message}'\n"
+                            f"Requested Corner: {corner_intent['corner']} at {corner_intent['year']} {corner_intent['grand_prix']}\n"
+                            f"Verified Historical DuckDB Data:\n{hist_res.get('summary', '')}\n\n"
+                            f"Grounded Web Context (if any):\n{research_summary or 'None available.'}\n\n"
+                            "Instructions:\n"
+                            "- Be direct and honest: state in 1 clause that per-corner ECU sensor speed at "
+                            f"{corner_intent['corner']} is not available prior to 2023.\n"
+                            "- Answer who was fastest overall from the verified DuckDB timings/speeds (quote exact lap times, km/h speeds, and finishing positions shown).\n"
+                            "- Incorporate any verified speed-trap or corner context from Grounded Web Context if present, without inventing any corner speeds.\n"
+                            "- Keep it concise (2 to 4 sentences) in authentic F1 race engineer tone."
+                        )
+                        engineer_text = ""
+                        async for chunk in self._stream_commentary_helper(prompt, fb_text, session):
+                            yield format_text_event(chunk)
+                            engineer_text += chunk
+
+                        resolved_drv = [d for d in (corner_intent["driver1"], corner_intent["driver2"]) if not str(d).startswith("AUTO")]
                         session.add_user_message(user_message)
-                        session.add_assistant_message(explanation + fb_text)
+                        session.add_assistant_message(explanation + engineer_text)
                         session.update_entities(
                             year=corner_intent["year"],
                             grand_prix=corner_intent["grand_prix"],
-                            drivers=[corner_intent["driver1"], corner_intent["driver2"]],
+                            drivers=resolved_drv,
                             tool="historical_sql",
                         )
                     return
 
+                driver_label = (
+                    "fastest qualifiers"
+                    if str(corner_intent["driver1"]).startswith("AUTO")
+                    else f"{corner_intent['driver1']} vs {corner_intent['driver2']}"
+                )
                 yield format_status_event(
                     "loading_telemetry",
-                    f"Delegating corner telemetry for {corner_intent['driver1']} vs {corner_intent['driver2']} through {corner_intent['corner']} to TelemetryAgent...",
+                    f"Delegating corner telemetry ({driver_label}) through {corner_intent['corner']} at {corner_intent['grand_prix']} to TelemetryAgent...",
                 )
 
                 corner_res = await self.a2a.compare_corners(
@@ -1551,6 +1768,14 @@ class RaceEngineerOrchestrator:
                     err_msg = corner_res.get("error") or corner_res.get("message") or f"Telemetry error: unrecognized corner '{corner_intent['corner']}'"
                     hint = corner_res.get("hint", "")
                     full_err = f"{err_msg} {hint}".strip()
+                    if not corner_res.get("unknown_corner"):
+                        fb_state = {"handled": False}
+                        async for ev in self._stream_research_response(
+                            user_message, session, fallback_reason=full_err, outcome=fb_state
+                        ):
+                            yield ev
+                        if fb_state["handled"]:
+                            return
                     yield format_error_event("UNKNOWN_CORNER" if corner_res.get("unknown_corner") else "TELEMETRY_ERROR", full_err)
                     yield format_text_event(f"Copy that. We encountered an issue loading telemetry: {full_err}")
                     return
@@ -1623,12 +1848,16 @@ class RaceEngineerOrchestrator:
                     yield format_text_event(chunk)
                     engineer_text += chunk
 
+                resolved_drivers = (
+                    corner_res.get("trace", {}).get("telemetry_params", {}).get("drivers")
+                    or [d for d in (corner_intent["driver1"], corner_intent["driver2"]) if not str(d).startswith("AUTO")]
+                )
                 session.add_user_message(user_message)
                 session.add_assistant_message(engineer_text)
                 session.update_entities(
                     year=corner_intent["year"],
                     grand_prix=corner_intent["grand_prix"],
-                    drivers=[corner_intent["driver1"], corner_intent["driver2"]],
+                    drivers=resolved_drivers,
                     corner=corner_intent["corner"],
                     tool="telemetry",
                 )
@@ -1648,18 +1877,18 @@ class RaceEngineerOrchestrator:
 
             sql_to_run = self._fallback_generate_sql(user_message)
 
+            q_words = re.findall(r"\b[a-zA-Z]{3,}\b", user_message.lower())
+            f1_common_terms = {
+                "f1", "race", "grand", "prix", "driver", "team", "points", "winner", "win",
+                "champion", "championship", "standings", "qualifying", "pole", "lap", "season",
+                "hamilton", "verstappen", "leclerc", "norris", "alonso", "sainz", "russell", "piastri",
+                "monza", "silverstone", "spa", "brazil", "monaco", "canada", "austria", "suzuka",
+                "results", "podium", "podiums", "fastest", "pit", "stop", "stewards", "engine"
+            }
+            has_f1_context = any(w in f1_common_terms for w in q_words)
+
             if not sql_to_run:
                 # Check for ambiguous gibberish
-                q_words = re.findall(r"\b[a-zA-Z]{3,}\b", user_message.lower())
-                f1_common_terms = {
-                    "f1", "race", "grand", "prix", "driver", "team", "points", "winner", "win",
-                    "champion", "championship", "standings", "qualifying", "pole", "lap", "season",
-                    "hamilton", "verstappen", "leclerc", "norris", "alonso", "sainz", "russell", "piastri",
-                    "monza", "silverstone", "spa", "brazil", "monaco", "canada", "austria", "suzuka",
-                    "results", "podium", "podiums", "fastest", "pit", "stop", "stewards", "engine"
-                }
-                has_f1_context = any(w in f1_common_terms for w in q_words)
-
                 if not has_f1_context and len(q_words) > 0 and not any(k in user_message.lower() for k in ["who", "what", "where", "when", "how", "list", "show"]):
                     clarify_msg = (
                         "Could you please clarify your request? "
@@ -1682,6 +1911,15 @@ class RaceEngineerOrchestrator:
             )
 
             if not hist_res.get("success") or hist_res.get("row_count", 0) == 0:
+                if has_f1_context:
+                    err_msg = hist_res.get("error") or "No matching records in historical database (covers 1950–2024)."
+                    fb_state = {"handled": False}
+                    async for ev in self._stream_research_response(
+                        user_message, session, fallback_reason=err_msg, outcome=fb_state
+                    ):
+                        yield ev
+                    if fb_state["handled"]:
+                        return
                 if hist_res.get("row_count", 0) == 0 and not sql_to_run:
                     clarify_msg = (
                         "Could you please clarify your request? "

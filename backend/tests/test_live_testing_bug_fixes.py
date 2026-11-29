@@ -223,3 +223,62 @@ def test_orchestrator_kills_phantom_sql_query(auth_header):
         )
 
     asyncio.run(_run())
+
+
+def test_orchestrator_pre2023_suzuka_returns_japanese_gp_not_brazil(auth_header):
+    """
+    Regression test: Pre-2023 Suzuka era-boundary fallback must query circuit/location
+    columns for Japanese Grand Prix and NEVER bleed into Brazilian Grand Prix.
+    """
+    async def _run():
+        orchestrator = RaceEngineerOrchestrator()
+        session = ConversationSession(session_id="test_suzuka_2018", user_id="test_user")
+        token = set_active_auth_header(auth_header["Authorization"])
+
+        events = []
+        try:
+            async for event_str in orchestrator.stream_query(
+                "Who's faster in 2018 in Suzuka circuit at 5th turn?",
+                session,
+            ):
+                events.append(event_str)
+        finally:
+            reset_active_auth_header(token)
+
+        full_output = "".join(events)
+        assert "Japanese Grand Prix" in full_output
+        assert "Brazilian Grand Prix" not in full_output
+        assert session.last_entities.year == 2018
+        assert session.last_entities.grand_prix == "Suzuka"
+
+    asyncio.run(_run())
+
+
+def test_orchestrator_pre2023_brazil_fastest_corner_queries_fastest_laps(auth_header):
+    """
+    Regression test: Pre-2023 speed/corner question ('Who was the fastest in 2017 brazil in corner 5')
+    must retrieve fastest_lap / fastest_lap_kph data (Max Verstappen 218.349 km/h) and consult
+    ResearchAgent + LLM debrief rather than dumping generic points order.
+    """
+    async def _run():
+        orchestrator = RaceEngineerOrchestrator()
+        session = ConversationSession(session_id="test_brazil_2017_fastest", user_id="test_user")
+        token = set_active_auth_header(auth_header["Authorization"])
+
+        events = []
+        try:
+            async for event_str in orchestrator.stream_query(
+                "Who was the fastest in 2017 brazil in corner 5",
+                session,
+            ):
+                events.append(event_str)
+        finally:
+            reset_active_auth_header(token)
+
+        full_output = "".join(events)
+        assert "Brazilian Grand Prix" in full_output
+        assert "fastest_lap" in full_output or "1:11.044" in full_output or "218.349" in full_output
+        assert "Max Verstappen" in full_output
+        assert "2023–present" in full_output
+
+    asyncio.run(_run())

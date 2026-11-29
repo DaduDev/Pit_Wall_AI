@@ -20,6 +20,8 @@ from typing import Any, Dict, Optional, Tuple
 import numpy as np
 from backend.app.data.duckdb_manager import get_duckdb_manager
 from backend.app.data.entity_resolver import EntityResolver, resolve_corner
+from backend.app.data.circuit_corners import get_circuit_corner_engine
+from backend.app.data.openf1_client import get_openf1_client
 from backend.app.agent.tools.telemetry import (
     interpolate_to_distance_grid,
     load_driver_lap,
@@ -147,23 +149,69 @@ def compare_corner_telemetry(
 
     # 1. Resolve Driver and Circuit Entities
     resolver = EntityResolver()
-    res_d1 = resolver.resolve_driver(driver1)
-    res_d2 = resolver.resolve_driver(driver2)
-    res_circ = resolver.resolve_circuit(grand_prix)
+    auto_d1 = str(driver1).strip().upper().startswith("AUTO")
+    auto_d2 = str(driver2).strip().upper().startswith("AUTO")
 
-    code_1 = res_d1["code"] if res_d1 and res_d1.get("code") else driver1.upper()
-    code_2 = res_d2["code"] if res_d2 and res_d2.get("code") else driver2.upper()
+    code_1 = ""
+    if not auto_d1:
+        res_d1 = resolver.resolve_driver(driver1)
+        code_1 = res_d1["code"] if res_d1 and res_d1.get("code") else driver1.upper()
+
+    code_2 = ""
+    if not auto_d2:
+        res_d2 = resolver.resolve_driver(driver2)
+        code_2 = res_d2["code"] if res_d2 and res_d2.get("code") else driver2.upper()
+
+    if auto_d1 or auto_d2:
+        of1 = get_openf1_client()
+        if auto_d1 and auto_d2:
+            top_codes = of1.resolve_top_session_drivers(year=year, grand_prix=grand_prix, session_type=session_type, limit=2)
+            if len(top_codes) < 2:
+                raise ValueError(f"Could not determine two timed drivers for {year} {grand_prix} '{session_type}'.")
+            code_1, code_2 = top_codes[0], top_codes[1]
+        elif auto_d1:
+            top_codes = of1.resolve_top_session_drivers(year=year, grand_prix=grand_prix, session_type=session_type, exclude=code_2, limit=1)
+            if not top_codes:
+                raise ValueError(f"Could not determine a comparison driver for {year} {grand_prix} '{session_type}'.")
+            code_1 = top_codes[0]
+        else:
+            top_codes = of1.resolve_top_session_drivers(year=year, grand_prix=grand_prix, session_type=session_type, exclude=code_1, limit=1)
+            if not top_codes:
+                raise ValueError(f"Could not determine a rival driver for {year} {grand_prix} '{session_type}'.")
+            code_2 = top_codes[0]
+
+    res_circ = resolver.resolve_circuit(grand_prix)
     circuit_key = res_circ["circuitRef"] if res_circ else grand_prix.lower()
 
-    # 2. Resolve Corner Reference
+    # 2. Resolve Corner Reference (curated nicknames + learned aliases + MultiViewer coordinates)
     corner_info = resolve_corner(circuit_key, corner)
-    if not corner_info or corner_info.get("distance_m") is None:
+    engine_res = get_circuit_corner_engine().resolve_corner(grand_prix, str(corner), year=year)
+
+    if engine_res.get("resolved"):
+        coords = engine_res.get("coordinates")
+        if corner_info:
+            corner_info = {
+                **corner_info,
+                "turn_number": engine_res.get("turn_number") or corner_info.get("turn_number"),
+                "nickname": engine_res.get("nickname") or corner_info.get("nickname"),
+                "coordinates": coords or corner_info.get("coordinates"),
+            }
+        else:
+            corner_info = {
+                "circuit_key": engine_res.get("circuit_slug") or circuit_key,
+                "turn_number": engine_res.get("turn_number"),
+                "nickname": engine_res.get("nickname") or str(corner),
+                "distance_m": engine_res.get("distance_m") or None,
+                "coordinates": coords,
+            }
+
+    if not corner_info or (corner_info.get("distance_m") is None and not corner_info.get("coordinates")):
         raise ValueError(
             f"Corner '{corner}' not recognized for {grand_prix}. "
             f"Please specify a recognized corner name or turn number (e.g. Turn 1, Copse, Eau Rouge)."
         )
 
-    apex_dist = float(corner_info["distance_m"])
+    apex_dist_raw = corner_info.get("distance_m")
 
     # 3. Load Laps for both drivers
     lap_a = load_driver_lap(
@@ -185,6 +233,22 @@ def compare_corner_telemetry(
     df_b = lap_b["telemetry"]
     meta_a = lap_a["metadata"]
     meta_b = lap_b["metadata"]
+
+    # Dynamic GPS projection when static distance_m isn't cached (e.g. MultiViewer-only turns or newly learned corners)
+    if apex_dist_raw is not None and float(apex_dist_raw) > 0:
+        apex_dist = float(apex_dist_raw)
+    else:
+        coords = corner_info.get("coordinates") or {}
+        cx, cy = coords.get("x"), coords.get("y")
+        if cx is None or cy is None:
+            raise ValueError(
+                f"Could not determine track position for corner '{corner}' at {grand_prix}."
+            )
+        ref_df = df_a if (df_a["X"].abs().sum() > 0 or df_a["Y"].abs().sum() > 0) else df_b
+        dists_sq = (ref_df["X"].to_numpy(dtype=float) - float(cx)) ** 2 + (ref_df["Y"].to_numpy(dtype=float) - float(cy)) ** 2
+        nearest_idx = int(np.argmin(dists_sq))
+        apex_dist = round(float(ref_df["Distance"].iloc[nearest_idx]), 1)
+        corner_info["distance_m"] = apex_dist
 
     # 4. Define 1-meter spatial distance grid (±200m around apex)
     max_dist = min(df_a["Distance"].max(), df_b["Distance"].max())
