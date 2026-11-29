@@ -150,9 +150,9 @@ def test_orchestrator_era_boundary_routes_to_historical(auth_header):
         assert "Silverstone" not in full_output
         assert "Copse" not in full_output
 
-        # Check that session updated with historical tool
+        # Check that session updated cleanly for the pre-2023 verified gap flow
         assert session.last_entities.year == 2021
-        assert session.last_entities.tool == "historical_sql"
+        assert session.last_entities.tool in ("verified_research", "historical_sql")
 
     asyncio.run(_run())
 

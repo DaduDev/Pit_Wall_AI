@@ -306,6 +306,73 @@ class ResearchAgent:
             },
         }
 
+    def _gather_duckdb_context(
+        self,
+        year: Optional[int] = None,
+        grand_prix: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Gather factual qualifying/fastest-lap context from DuckDB (1950–2024) when available."""
+        if not year or year > 2024 or not grand_prix:
+            return []
+        try:
+            from backend.app.data.duckdb_manager import get_duckdb_manager
+
+            db = get_duckdb_manager()
+            gp_clean = re.sub(r"[^a-z0-9\s\-]", "", grand_prix.strip().lower()).strip()
+            if any(b in gp_clean for b in ("brazil", "interlagos", "sao paulo", "são paulo")):
+                gp_filter = (
+                    "(lower(grand_prix) LIKE '%brazil%' OR lower(grand_prix) LIKE '%são paulo%' "
+                    "OR lower(circuit_country) = 'brazil' OR lower(circuit_ref) = 'interlagos')"
+                )
+            else:
+                gp_filter = (
+                    f"(lower(grand_prix) LIKE '%{gp_clean}%' OR lower(circuit) LIKE '%{gp_clean}%' "
+                    f"OR lower(circuit_country) LIKE '%{gp_clean}%' OR lower(circuit_location) LIKE '%{gp_clean}%' "
+                    f"OR lower(circuit_ref) LIKE '%{gp_clean}%')"
+                )
+            sql = (
+                "SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, "
+                "fastestLapTime AS fastest_lap, fastestLapSpeed AS fastest_lap_kph, finish_time, grid, points "
+                f"FROM v_race_results WHERE year = {int(year)} AND {gp_filter} "
+                "ORDER BY fastestLapSpeed DESC NULLS LAST, position ASC LIMIT 10"
+            )
+            res = db.execute_query(sql)
+            return res.get("data") or []
+        except Exception as e:
+            logger.debug(f"DuckDB context lookup skipped: {e}")
+            return []
+
+    def retrieve_f1_evidence(
+        self,
+        query: str,
+        year: Optional[int] = None,
+        grand_prix: Optional[str] = None,
+        corner: Optional[str] = None,
+        drivers: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Agent 1 (Retrieval Agent) entry point for uncovered telemetry/eras (1950–2022 or missing sessions/years).
+        Gathers grounded web telemetry/race evidence plus factual DuckDB context when within 1950–2024.
+        """
+        web_res = self.research_topic(query)
+        duckdb_rows = self._gather_duckdb_context(year=year, grand_prix=grand_prix)
+        web_card = web_res.get("web_card") or {}
+        return {
+            "success": bool(web_res.get("success")),
+            "query": query,
+            "year": year,
+            "grand_prix": grand_prix,
+            "corner": corner,
+            "drivers": drivers or [],
+            "summary": web_res.get("summary", ""),
+            "findings": web_card.get("key_findings", []),
+            "sources": web_res.get("sources", []),
+            "duckdb_rows": duckdb_rows,
+            "grounded": bool(web_res.get("grounded")),
+            "provider": web_res.get("provider", "gemini"),
+            "retrieval_dataset_id": web_res.get("dataset_id"),
+        }
+
     def resolve_and_learn_corner(self, circuit: str, corner_query: str, year: int = 2024) -> Dict[str, Any]:
         """
         Research an unknown corner nickname, determine its official turn number,

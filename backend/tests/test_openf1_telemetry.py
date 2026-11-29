@@ -259,6 +259,7 @@ def test_openf1_null_drs_channel_2026_handled_safely(tmp_path, monkeypatch):
         ],
     )
     monkeypatch.setattr(client, "get_location", lambda *args, **kwargs: [])
+    monkeypatch.setattr(client, "get_stints", lambda *args, **kwargs: [])
 
     res = client.load_openf1_driver_lap(2026, "Italy", "VER", "Q")
     df = res["telemetry"]

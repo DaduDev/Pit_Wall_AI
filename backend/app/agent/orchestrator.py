@@ -34,6 +34,7 @@ from backend.app.config import settings, build_thinking_config, is_unsupported_t
 from backend.app.llm import stream_with_failover, get_active_provider_hint
 from backend.app.agent.prompts.system import RACE_ENGINEER_SYSTEM_PROMPT
 from backend.app.a2a.client import A2AClient, get_a2a_client
+from backend.app.charts.historical_charts import detect_requested_chart_format
 from backend.app.data.circuit_corners import get_circuit_corner_engine
 from backend.app.chat.session import ConversationSession
 from backend.app.chat.streaming import (
@@ -514,6 +515,21 @@ class RaceEngineerOrchestrator:
         "zhou": "ZHO", "zho": "ZHO",
         "magnussen": "MAG", "kevin magnussen": "MAG", "mag": "MAG",
         "ricciardo": "RIC", "daniel ricciardo": "RIC", "ric": "RIC",
+        "vettel": "VET", "sebastian vettel": "VET", "vet": "VET",
+        "raikkonen": "RAI", "kimi raikkonen": "RAI", "rai": "RAI",
+        "rosberg": "ROS", "nico rosberg": "ROS", "ros": "ROS",
+        "button": "BUT", "jenson button": "BUT", "but": "BUT",
+        "massa": "MAS", "felipe massa": "MAS", "mas": "MAS",
+        "webber": "WEB", "mark webber": "WEB",
+        "barrichello": "BAR", "rubens barrichello": "BAR",
+        "coulthard": "COU", "david coulthard": "COU",
+        "hakkinen": "HAK", "mika hakkinen": "HAK",
+        "schumacher": "MSC", "michael schumacher": "MSC", "msc": "MSC",
+        "senna": "SEN", "ayrton senna": "SEN", "sen": "SEN",
+        "prost": "PRO", "alain prost": "PRO", "pro": "PRO",
+        "mansell": "MAN", "nigel mansell": "MAN",
+        "piquet": "PIQ", "nelson piquet": "PIQ",
+        "lauda": "LAU", "niki lauda": "LAU",
     }
     _MODERN_DRIVERS_CACHE: Optional[Dict[str, str]] = None
 
@@ -967,111 +983,231 @@ class RaceEngineerOrchestrator:
 
         return None
 
+    def _build_telemetry_chart_kwargs(
+        self,
+        viz_res: Dict[str, Any],
+        *,
+        fallback_spec: Optional[Dict[str, Any]],
+        fallback_meta: Optional[Dict[str, Any]],
+        default_chart_type: str,
+        default_viz_type: str,
+        title: str,
+        caption: str,
+    ) -> Dict[str, Any]:
+        """Build format_chart_event kwargs for telemetry while honoring custom kpi/table requests."""
+        raw_viz_type = (viz_res or {}).get("viz_type", "")
+        if raw_viz_type in ("kpi_card", "data_table"):
+            structured = self._build_historical_chart_kwargs(viz_res, fallback_title=title)
+            if structured:
+                return structured
+
+        chart_spec = (viz_res or {}).get("figure") or fallback_spec
+        chart_meta = (viz_res or {}).get("metadata") or fallback_meta
+        return {
+            "chart_type": default_chart_type,
+            "viz_type": default_viz_type,
+            "title": title,
+            "spec": chart_spec,
+            "figure": chart_spec,
+            "caption": caption,
+            "metadata": chart_meta,
+        }
+
     async def _stream_research_response(
         self,
         user_message: str,
         session: ConversationSession,
         fallback_reason: Optional[str] = None,
         outcome: Optional[Dict[str, bool]] = None,
+        *,
+        year: Optional[int] = None,
+        grand_prix: Optional[str] = None,
+        corner: Optional[str] = None,
+        drivers: Optional[List[str]] = None,
+        era_notice: Optional[str] = None,
+        notes_override: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
-        Delegate a query to ResearchAgent + PresentationAgent and stream its SSE events.
-        Used both for explicit research inquiries and as an intelligent fallback when
-        DuckDB/OpenF1 cannot return primary data. Marks outcome['handled'] = True when
-        ResearchAgent succeeds so fallback callers do not emit an error afterwards.
+        Execute the 3-agent gap-filling pipeline for uncovered seasons/sessions:
+        RetrievalAgent (/a2a/research/retrieve) -> VerificationAgent (/a2a/verify/verify) ->
+        PresentationAgent (/a2a/viz/render), streaming verified Plotly charts + WebIntelligenceCard.
         """
         status_msg = (
-            "Primary telemetry/data unavailable — consulting Research Agent for verified session details..."
-            if fallback_reason
-            else "Consulting Research Agent with Google Search Grounding..."
+            "Primary telemetry/data unavailable — consulting RetrievalAgent & VerificationAgent..."
+            if (fallback_reason or era_notice)
+            else "Gathering evidence via RetrievalAgent..."
         )
         yield format_status_event("consulting_research", status_msg)
-        res_research = await self.a2a.query_research(query=user_message)
+        res_ret = await self.a2a.retrieve_evidence(
+            query=user_message,
+            year=year,
+            grand_prix=grand_prix,
+            corner=corner,
+            drivers=drivers,
+        )
 
-        if res_research.get("success") and res_research.get("dataset_id"):
+        if res_ret.get("success"):
             if outcome is not None:
                 outcome["handled"] = True
-            dataset_id = res_research["dataset_id"]
+
+            yield format_status_event(
+                "verifying_findings",
+                "Fact-checking retrieved F1 evidence with VerificationAgent...",
+            )
+            res_ver = await self.a2a.verify_findings(
+                user_query=user_message,
+                retrieved_summary=res_ret.get("summary", ""),
+                findings=res_ret.get("findings", []),
+                sources=res_ret.get("sources", []),
+                duckdb_rows=res_ret.get("duckdb_rows", []),
+                provider=res_ret.get("provider", "gemini"),
+                grounded=bool(res_ret.get("grounded")),
+                year=year,
+                grand_prix=grand_prix,
+                corner=corner,
+                drivers=drivers,
+            )
+
+            dataset_id = res_ver.get("dataset_id") or res_ret.get("dataset_id")
+            requested_format = detect_requested_chart_format(user_message)
             viz_res = await self.a2a.render_viz(
                 dataset_id=dataset_id,
                 user_query=user_message,
-                domain="research",
-                summary=res_research.get("summary", ""),
+                domain="verified_research",
+                summary=res_ver.get("verified_summary") or res_ret.get("summary", ""),
+                display_preferences={"chart_format": requested_format},
             )
 
             hops = self.a2a.get_hops()
             research_provider = (
-                res_research.get("trace", {}).get("provider")
-                or res_research.get("provider")
-                or ("gemini" if res_research.get("grounded") else "ollama_fallback")
+                res_ver.get("provider")
+                or res_ret.get("provider")
+                or ("gemini" if res_ret.get("grounded") else "ollama_fallback")
             )
             research_notes_map = {
-                "cache": "Cached Search Grounding.",
-                "gemini": "Verified via ResearchAgent with Google Search Grounding.",
-                "groq_fallback": "Generated via Groq Cloud Fallback — No Live Search.",
-                "openrouter_fallback": "Generated via OpenRouter Free Fallback — No Live Search.",
-                "ollama_fallback": "Generated via Local Ollama Fallback — Offline Model.",
+                "cache": "Cached evidence verified by VerificationAgent.",
+                "gemini": "Retrieved with Google Search Grounding and verified by VerificationAgent.",
+                "groq_fallback": "Retrieved via Groq Cloud Fallback and verified by VerificationAgent.",
+                "openrouter_fallback": "Retrieved via OpenRouter Fallback and verified by VerificationAgent.",
+                "ollama_fallback": "Retrieved via Local Ollama and verified by VerificationAgent.",
             }
-            research_notes = research_notes_map.get(
+            research_notes = notes_override or research_notes_map.get(
                 research_provider,
-                "Verified via ResearchAgent." if res_research.get("grounded") else "Generated via fallback model (no live search).",
+                "Retrieved and verified via VerificationAgent.",
             )
-            if fallback_reason:
+            if fallback_reason and not notes_override:
                 research_notes = f"Fallback after data miss ({fallback_reason}). {research_notes}"
 
             trace_payload = {
-                "data_domain": "research",
+                "data_domain": "verified_research",
                 "provider": research_provider,
-                "confidence": 1.0 if res_research.get("grounded") else 0.7,
+                "confidence": res_ver.get("confidence", 0.9 if res_ret.get("grounded") else 0.7),
                 "dataset_id": dataset_id,
                 "a2a_hops": hops,
-                "grounding_sources": res_research.get("sources", []),
-                "grounded": res_research.get("grounded", False),
+                "grounding_sources": res_ver.get("sources") or res_ret.get("sources", []),
+                "grounded": bool(res_ret.get("grounded")),
                 "notes": research_notes,
             }
             yield format_trace_event(**trace_payload)
 
-            web_card = viz_res.get("web_intelligence_card") or viz_res.get("web_card") or viz_res
-            web_title = web_card.get("title") or user_message
-            yield format_chart_event(
-                chart_type="web_intelligence_card",
-                viz_type="web_intelligence_card",
-                title=web_title,
-                spec=viz_res,
-                web_intelligence_card=web_card,
-                caption=web_title,
-                metadata=viz_res.get("metadata"),
-            )
-
-            yield format_status_event("analyzing_results", "Research card generated — Engineer delivering debrief...")
-
-            summary_text = res_research.get("summary", "")
-            fallback_prefix = ""
-            if fallback_reason:
-                fallback_prefix = (
-                    f"Primary Telemetry/Data Note: {fallback_reason}\n"
-                    "- Clearly note upfront in 1 short phrase that raw telemetry/database records were unavailable, then summarize the verified findings.\n"
+            viz_type = viz_res.get("viz_type", "web_intelligence_card")
+            chart_title = viz_res.get("title") or res_ver.get("chart_title") or user_message
+            if viz_type == "data_table" and viz_res.get("data_table"):
+                yield format_chart_event(
+                    chart_type="data_table",
+                    viz_type="data_table",
+                    title=chart_title,
+                    spec=viz_res,
+                    data_table=viz_res["data_table"],
+                    caption=chart_title,
+                    metadata=viz_res.get("metadata"),
                 )
+            elif viz_type == "kpi_card" and viz_res.get("kpi_card"):
+                yield format_chart_event(
+                    chart_type="kpi_card",
+                    viz_type="kpi_card",
+                    title=chart_title,
+                    spec=viz_res,
+                    kpi_card=viz_res["kpi_card"],
+                    caption=chart_title,
+                    metadata=viz_res.get("metadata"),
+                )
+            else:
+                web_card = viz_res.get("web_intelligence_card") or viz_res.get("web_card") or viz_res
+                web_title = (web_card.get("title") if isinstance(web_card, dict) else None) or chart_title
+                fig_payload = viz_res.get("figure")
+                yield format_chart_event(
+                    chart_type="web_intelligence_card",
+                    viz_type="web_intelligence_card",
+                    title=web_title,
+                    spec=fig_payload if (isinstance(fig_payload, dict) and fig_payload.get("data")) else viz_res,
+                    figure=fig_payload,
+                    web_intelligence_card=web_card,
+                    caption=web_title,
+                    metadata=viz_res.get("metadata"),
+                )
+
+            yield format_status_event("analyzing_results", "Verified visual rendered — Engineer delivering debrief...")
+
+            verified_summary = res_ver.get("verified_summary") or res_ret.get("summary", "")
+            verified_facts = res_ver.get("verified_facts") or []
+            duckdb_rows = res_ret.get("duckdb_rows") or []
+            db_snippet = ""
+            if duckdb_rows:
+                top_snippets = []
+                for r in duckdb_rows[:3]:
+                    drv = r.get("driver_name") or r.get("driver_code") or ""
+                    gp_name = r.get("grand_prix") or ""
+                    spd = r.get("fastest_lap_kph") or r.get("fastestLapSpeed")
+                    ftime = r.get("fastest_lap") or r.get("fastestLapTime") or r.get("finish_time")
+                    pos = r.get("position")
+                    bits = [b for b in (f"P{pos}" if pos else "", drv, gp_name, ftime, f"{spd} km/h" if spd else "") if b]
+                    if bits:
+                        top_snippets.append(" ".join(bits))
+                if top_snippets:
+                    db_snippet = "Verified Official Records: " + "; ".join(top_snippets) + "."
+
+            fallback_text = "\n\n".join(p for p in (db_snippet, verified_summary) if p) or "Verified historical findings presented."
+            fallback_prefix = ""
+            if era_notice or fallback_reason:
+                reason_text = era_notice or fallback_reason or ""
+                fallback_prefix = (
+                    f"Data Domain Context: {reason_text}\n"
+                    "- If exact ECU sensor telemetry is unavailable for this era/session, mention that calmly in one brief phrase without any warning icons, then answer directly with verified data.\n"
+                )
+
+            facts_text = "\n".join(f"- {f}" for f in verified_facts[:5])
             prompt = (
                 f"User Question: '{user_message}'\n"
-                f"Grounded Research Findings:\n{summary_text}\n\n"
+                f"Verified Findings Summary:\n{verified_summary}\n"
+                f"Verified Facts:\n{facts_text or 'None listed.'}\n"
+                f"{db_snippet}\n\n"
                 "Instructions:\n"
                 f"{fallback_prefix}"
-                "- Deliver a concise, authoritative 2 to 3 sentence pit-wall debrief on the topic.\n"
-                "- State verified facts from the findings. Never invent telemetry numbers or lap traces."
+                "- Deliver a concise, authoritative 2 to 4 sentence Race Engineer debrief strictly using verified findings above.\n"
+                "- Do NOT output warning emojis (⚠️), warning headings, or mention internal agents (RetrievalAgent, VerificationAgent, PresentationAgent).\n"
+                "- Quote exact verified driver names, Grand Prix names, lap times, or km/h speeds when present.\n"
+                "- Never invent telemetry numbers or corner speeds not in the verified findings."
             )
             engineer_text = ""
-            async for chunk in self._stream_commentary_helper(prompt, summary_text, session):
+            async for chunk in self._stream_commentary_helper(prompt, fallback_text, session):
                 yield format_text_event(chunk)
                 engineer_text += chunk
 
             session.add_user_message(user_message)
             session.add_assistant_message(engineer_text)
-            session.update_entities(tool="research")
+            clean_drivers = [d for d in (drivers or []) if d and not str(d).startswith("AUTO")]
+            session.update_entities(
+                year=year,
+                grand_prix=grand_prix,
+                drivers=clean_drivers or None,
+                corner=corner,
+                tool="verified_research",
+            )
             return
 
-        if not fallback_reason:
-            err_msg = res_research.get("error") or "Research inquiry could not be completed."
+        if not fallback_reason and not era_notice:
+            err_msg = res_ret.get("error") or "Research inquiry could not be completed."
             yield format_error_event("RESEARCH_ERROR", err_msg)
             yield format_text_event(f"Copy that. We were unable to retrieve verified sources for this inquiry: {err_msg}")
 
@@ -1156,18 +1292,52 @@ class RaceEngineerOrchestrator:
                 },
             )
 
+    async def _stream_pre2023_telemetry_gap(
+        self,
+        user_message: str,
+        session: ConversationSession,
+        *,
+        domain_label: str,
+        year: int,
+        grand_prix: str,
+        drivers: Optional[List[str]] = None,
+        corner: Optional[str] = None,
+    ) -> AsyncGenerator[str, None]:
+        """Handle pre-2023 telemetry requests via RetrievalAgent -> VerificationAgent -> VisualizationAgent."""
+        era_status = (
+            f"Car sensor telemetry ({domain_label}) is digitally available for 2023–present via the OpenF1 REST API. "
+            f"For the {year} {grand_prix}, consulting archived F1 evidence and official timing records."
+        )
+        yield format_status_event("era_boundary", era_status)
+        fb_state: Dict[str, bool] = {"handled": False}
+        async for ev in self._stream_research_response(
+            user_message,
+            session,
+            fallback_reason=era_status,
+            outcome=fb_state,
+            year=year,
+            grand_prix=grand_prix,
+            corner=corner,
+            drivers=drivers,
+            era_notice=None,
+            notes_override=f"Pre-2023 ({year}) telemetry gap handled via RetrievalAgent + VerificationAgent + PresentationAgent.",
+        ):
+            yield ev
+        if not fb_state["handled"]:
+            yield format_text_event(f"Unable to retrieve verified historical data for {year} {grand_prix}.")
+
     async def _execute_stream_query(
         self,
         user_message: str,
         session: ConversationSession,
     ) -> AsyncGenerator[str, None]:
         """
-        Executes user query via the 4 Pass 1 A2A Specialists and yields typed SSE frames.
-        Guarantees strict SSE ordering:
-        status -> trace -> chart/web_card -> text -> done.
+        Executes user query via Direct Data/Telemetry services (covered seasons) or
+        Retrieval -> Verification (uncovered gaps) paired with PresentationAgent across all paths.
         """
         start_time = time.perf_counter()
         self.a2a.clear_hops()
+        requested_format = detect_requested_chart_format(user_message)
 
         try:
             # ==========================================
@@ -1187,7 +1357,7 @@ class RaceEngineerOrchestrator:
                 stint_cache_key = (
                     f"tyre_stints:{stint_intent['year']}:"
                     f"{stint_intent['grand_prix'].lower()}:"
-                    f"{stint_intent['session_type'].lower()}:{drivers_key}"
+                    f"{stint_intent['session_type'].lower()}:{drivers_key}:{requested_format}"
                 )
 
                 if stint_cache_key in _RESPONSE_CACHE:
@@ -1206,73 +1376,21 @@ class RaceEngineerOrchestrator:
                         await asyncio.sleep(0.01)
                     return
 
-                # Pre-2023 Era Boundary Enforcement
                 if stint_intent["year"] < 2023:
-                    era_msg = (
-                        f"Car sensor telemetry and tyre stint data is digitally available for 2023–present via the OpenF1 REST API. "
-                        f"For the {stint_intent['year']} {stint_intent['grand_prix']}, sensor-level tyre degradation is not available, "
-                        f"but official pit stops and race classifications are available in Historical Analytics."
-                    )
-                    yield format_status_event("era_boundary", era_msg)
-
-                    gp_filter = self._build_gp_sql_filter(stint_intent["grand_prix"], alias="p")
-                    sql = (
-                        f"SELECT p.year, p.grand_prix, p.stop, p.lap, p.duration, p.duration_ms, "
-                        f"p.driver_name, p.driver_code, p.constructor "
-                        f"FROM v_pit_stops p "
-                        f"WHERE p.year = {stint_intent['year']} "
-                        f"AND {gp_filter} "
-                        f"ORDER BY p.lap ASC, p.duration_ms ASC LIMIT 15;"
-                    )
-                    hist_res = await self.a2a.query_historical(sql=sql, chart_title=f"{stint_intent['year']} {stint_intent['grand_prix']} Pit Stops")
-
-                    if hist_res.get("success") and hist_res.get("dataset_id"):
-                        viz_res = await self.a2a.render_viz(
-                            dataset_id=hist_res["dataset_id"],
-                            user_query=user_message,
-                            domain="historical_sql",
-                            summary=f"{stint_intent['year']} {stint_intent['grand_prix']} Pit Stops",
-                        )
-                        hops = self.a2a.get_hops()
-                        yield format_trace_event(
-                            data_domain="historical",
-                            provider=hist_res.get("provider") or get_active_provider_hint(),
-                            query=hist_res["trace"].get("sql", sql),
-                            execution_time_ms=hist_res.get("execution_time_ms"),
-                            row_count=hist_res.get("row_count"),
-                            dataset_id=hist_res["dataset_id"],
-                            a2a_hops=hops,
-                            notes=f"Tyre stint sensor data unavailable for pre-2023 ({stint_intent['year']}). Retrieved official pit stops from DuckDB.",
-                        )
-                        hist_chart_kwargs = self._build_historical_chart_kwargs(
-                            viz_res,
-                            fallback_title=f"{stint_intent['year']} {stint_intent['grand_prix']} Pit Stops",
-                        )
-                        if hist_chart_kwargs:
-                            yield format_chart_event(**hist_chart_kwargs)
-
-                        explanation = (
-                            f"⚠️ **Telemetry Era Boundary Notice**: Free high-frequency tyre stint sensor data is digitally available for **2023–present** via OpenF1. "
-                            f"For the **{stint_intent['year']} {stint_intent['grand_prix']}**, sensor-level tyre degradation is not available, "
-                            f"but official pit stops from our historical database are plotted on your stage:\n\n"
-                        )
-                        yield format_text_event(explanation)
-                        fb_text = hist_res.get("summary", "Official pit stop timings retrieved.")
-                        yield format_text_event(fb_text)
-
-                        session.add_user_message(user_message)
-                        session.add_assistant_message(explanation + fb_text)
-                        session.update_entities(
-                            year=stint_intent["year"],
-                            grand_prix=stint_intent["grand_prix"],
-                            drivers=[d for d in [stint_intent["driver1"], stint_intent["driver2"]] if d],
-                            tool="historical_sql",
-                        )
+                    async for ev in self._stream_pre2023_telemetry_gap(
+                        user_message,
+                        session,
+                        domain_label="tyre stint & sensor degradation",
+                        year=stint_intent["year"],
+                        grand_prix=stint_intent["grand_prix"],
+                        drivers=[d for d in [stint_intent["driver1"], stint_intent["driver2"]] if d],
+                    ):
+                        yield ev
                     return
 
                 yield format_status_event(
                     "loading_strategy",
-                    f"Delegating tyre stint analysis for {stint_intent['grand_prix']} {stint_intent['year']} to TelemetryAgent...",
+                    f"Fetching tyre stint analysis for {stint_intent['grand_prix']} {stint_intent['year']} via OpenF1 telemetry...",
                 )
 
                 stint_res = await self.a2a.analyze_tyre_stints(
@@ -1286,7 +1404,13 @@ class RaceEngineerOrchestrator:
                     err_msg = stint_res.get("error") or "Tyre stint analysis failed."
                     fb_state: Dict[str, bool] = {"handled": False}
                     async for ev in self._stream_research_response(
-                        user_message, session, fallback_reason=err_msg, outcome=fb_state
+                        user_message,
+                        session,
+                        fallback_reason=err_msg,
+                        outcome=fb_state,
+                        year=stint_intent["year"],
+                        grand_prix=stint_intent["grand_prix"],
+                        drivers=stint_intent["drivers"],
                     ):
                         yield ev
                     if fb_state["handled"]:
@@ -1301,6 +1425,7 @@ class RaceEngineerOrchestrator:
                     user_query=user_message,
                     domain="tyre_degradation",
                     summary=stint_res.get("summary", ""),
+                    display_preferences={"chart_format": requested_format},
                 )
 
                 hops = self.a2a.get_hops()
@@ -1315,18 +1440,16 @@ class RaceEngineerOrchestrator:
                 }
                 yield format_trace_event(**trace_payload)
 
-                chart_spec = viz_res.get("figure") or stint_res.get("chart", {}).get("spec")
-                chart_meta = viz_res.get("metadata") or stint_res.get("chart", {}).get("metadata")
                 stint_caption = stint_res.get("summary", "Tyre Stint Degradation")
-                stint_chart_kwargs = {
-                    "chart_type": "tyre_degradation",
-                    "viz_type": "tyre_stints",
-                    "title": f"{stint_intent['year']} {stint_intent['grand_prix']} Tyre Stints",
-                    "spec": chart_spec,
-                    "figure": chart_spec,
-                    "caption": stint_caption,
-                    "metadata": chart_meta,
-                }
+                stint_chart_kwargs = self._build_telemetry_chart_kwargs(
+                    viz_res,
+                    fallback_spec=stint_res.get("chart", {}).get("spec"),
+                    fallback_meta=stint_res.get("chart", {}).get("metadata"),
+                    default_chart_type="tyre_degradation",
+                    default_viz_type="tyre_stints",
+                    title=f"{stint_intent['year']} {stint_intent['grand_prix']} Tyre Stints",
+                    caption=stint_caption,
+                )
                 yield format_chart_event(**stint_chart_kwargs)
 
                 yield format_status_event("analyzing_results", "Data plotted — Engineer analyzing results...")
@@ -1372,7 +1495,7 @@ class RaceEngineerOrchestrator:
                 full_lap_cache_key = (
                     f"full_lap:{full_lap_intent['year']}:"
                     f"{full_lap_intent['grand_prix'].lower()}:"
-                    f"{full_lap_intent.get('session_type', 'qualifying').lower()}:{drivers_key}"
+                    f"{full_lap_intent.get('session_type', 'qualifying').lower()}:{drivers_key}:{requested_format}"
                 )
 
                 if full_lap_cache_key in _RESPONSE_CACHE:
@@ -1391,71 +1514,21 @@ class RaceEngineerOrchestrator:
                         await asyncio.sleep(0.01)
                     return
 
-                # Pre-2023 Era Boundary Enforcement
                 if full_lap_intent["year"] < 2023:
-                    era_msg = (
-                        f"Car sensor telemetry (ECU speed, throttle, brake, gear) is digitally available for 2023–present via the OpenF1 REST API. "
-                        f"For the {full_lap_intent['year']} {full_lap_intent['grand_prix']}, high-frequency sensor telemetry is not available, "
-                        f"but official race classifications, lap times, and sector data are available in Historical Analytics."
-                    )
-                    yield format_status_event("era_boundary", era_msg)
-
-                    gp_filter = self._build_gp_sql_filter(full_lap_intent["grand_prix"])
-                    sql = (
-                        f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, points, finish_time, grid, status "
-                        f"FROM v_race_results "
-                        f"WHERE year = {full_lap_intent['year']} "
-                        f"AND {gp_filter} "
-                        f"ORDER BY position ASC LIMIT 15;"
-                    )
-                    hist_res = await self.a2a.query_historical(sql=sql, chart_title=f"{full_lap_intent['year']} {full_lap_intent['grand_prix']} Results")
-
-                    if hist_res.get("success") and hist_res.get("dataset_id"):
-                        viz_res = await self.a2a.render_viz(
-                            dataset_id=hist_res["dataset_id"],
-                            user_query=user_message,
-                            domain="historical_sql",
-                            summary=f"{full_lap_intent['year']} {full_lap_intent['grand_prix']} Results",
-                        )
-                        hops = self.a2a.get_hops()
-                        yield format_trace_event(
-                            data_domain="historical",
-                            provider=hist_res.get("provider") or get_active_provider_hint(),
-                            query=hist_res["trace"].get("sql", sql),
-                            execution_time_ms=hist_res.get("execution_time_ms"),
-                            row_count=hist_res.get("row_count"),
-                            dataset_id=hist_res["dataset_id"],
-                            a2a_hops=hops,
-                            notes=f"Full-lap telemetry unavailable for pre-2023 ({full_lap_intent['year']}). Retrieved official race results from DuckDB.",
-                        )
-                        hist_chart_kwargs = self._build_historical_chart_kwargs(
-                            viz_res,
-                            fallback_title=f"{full_lap_intent['year']} {full_lap_intent['grand_prix']} Results",
-                        )
-                        if hist_chart_kwargs:
-                            yield format_chart_event(**hist_chart_kwargs)
-
-                        explanation = (
-                            f"⚠️ **Telemetry Era Boundary Notice**: Free high-frequency car sensor telemetry is digitally available for **2023–present** via OpenF1. "
-                            f"For the **{full_lap_intent['year']} {full_lap_intent['grand_prix']}**, car sensor telemetry is not available, but official race classifications and timings from our historical database are plotted on your stage:\n\n"
-                        )
-                        yield format_text_event(explanation)
-                        fb_text = hist_res.get("summary", "Official race classifications retrieved.")
-                        yield format_text_event(fb_text)
-
-                        session.add_user_message(user_message)
-                        session.add_assistant_message(explanation + fb_text)
-                        session.update_entities(
-                            year=full_lap_intent["year"],
-                            grand_prix=full_lap_intent["grand_prix"],
-                            drivers=[full_lap_intent["driver1"], full_lap_intent["driver2"]],
-                            tool="historical_sql",
-                        )
+                    async for ev in self._stream_pre2023_telemetry_gap(
+                        user_message,
+                        session,
+                        domain_label="full-lap ECU telemetry",
+                        year=full_lap_intent["year"],
+                        grand_prix=full_lap_intent["grand_prix"],
+                        drivers=[full_lap_intent["driver1"], full_lap_intent["driver2"]],
+                    ):
+                        yield ev
                     return
 
                 yield format_status_event(
                     "loading_telemetry",
-                    f"Delegating full-lap telemetry for {full_lap_intent['driver1']} vs {full_lap_intent['driver2']} to TelemetryAgent...",
+                    f"Fetching full-lap telemetry for {full_lap_intent['driver1']} vs {full_lap_intent['driver2']} via OpenF1...",
                 )
 
                 lap_res = await self.a2a.compare_lap(
@@ -1470,7 +1543,13 @@ class RaceEngineerOrchestrator:
                     err_msg = lap_res.get("error") or "Full lap comparison failed."
                     fb_state = {"handled": False}
                     async for ev in self._stream_research_response(
-                        user_message, session, fallback_reason=err_msg, outcome=fb_state
+                        user_message,
+                        session,
+                        fallback_reason=err_msg,
+                        outcome=fb_state,
+                        year=full_lap_intent["year"],
+                        grand_prix=full_lap_intent["grand_prix"],
+                        drivers=[full_lap_intent["driver1"], full_lap_intent["driver2"]],
                     ):
                         yield ev
                     if fb_state["handled"]:
@@ -1485,6 +1564,7 @@ class RaceEngineerOrchestrator:
                     user_query=user_message,
                     domain="full_lap_telemetry",
                     summary=lap_res.get("summary", ""),
+                    display_preferences={"chart_format": requested_format},
                 )
 
                 hops = self.a2a.get_hops()
@@ -1499,29 +1579,26 @@ class RaceEngineerOrchestrator:
                 }
                 yield format_trace_event(**trace_payload)
 
-                chart_spec = viz_res.get("figure") or lap_res.get("chart", {}).get("spec")
-                chart_meta = viz_res.get("metadata") or lap_res.get("chart", {}).get("metadata")
                 d1_lap_time = lap_res.get("driver_1_lap_time") or ""
                 d2_lap_time = lap_res.get("driver_2_lap_time") or ""
                 faster_drv = lap_res.get("faster_driver") or ""
-                if isinstance(chart_meta, dict):
-                    chart_meta = {
-                        **chart_meta,
+                lap_caption = lap_res.get("summary", "Full-Lap Telemetry Overlay")
+                lap_chart_kwargs = self._build_telemetry_chart_kwargs(
+                    viz_res,
+                    fallback_spec=lap_res.get("chart", {}).get("spec"),
+                    fallback_meta=lap_res.get("chart", {}).get("metadata"),
+                    default_chart_type="full_lap_comparison",
+                    default_viz_type="full_lap",
+                    title=f"{full_lap_intent['year']} {full_lap_intent['grand_prix']} Full-Lap Overlay",
+                    caption=lap_caption,
+                )
+                if isinstance(lap_chart_kwargs.get("metadata"), dict):
+                    lap_chart_kwargs["metadata"] = {
+                        **lap_chart_kwargs["metadata"],
                         "driver_1_lap_time": d1_lap_time,
                         "driver_2_lap_time": d2_lap_time,
                         "faster_driver": faster_drv,
                     }
-
-                lap_caption = lap_res.get("summary", "Full-Lap Telemetry Overlay")
-                lap_chart_kwargs = {
-                    "chart_type": "full_lap_comparison",
-                    "viz_type": "full_lap",
-                    "title": f"{full_lap_intent['year']} {full_lap_intent['grand_prix']} Full-Lap Overlay",
-                    "spec": chart_spec,
-                    "figure": chart_spec,
-                    "caption": lap_caption,
-                    "metadata": chart_meta,
-                }
                 yield format_chart_event(**lap_chart_kwargs)
 
                 yield format_status_event("analyzing_results", "Data plotted — Engineer analyzing results...")
@@ -1569,7 +1646,7 @@ class RaceEngineerOrchestrator:
                 corner_cache_key = (
                     f"corner:{corner_intent['year']}:"
                     f"{corner_intent['grand_prix'].lower()}:"
-                    f"{corner_intent['corner'].lower()}:{drivers_key}"
+                    f"{corner_intent['corner'].lower()}:{drivers_key}:{requested_format}"
                 )
 
                 if corner_cache_key in _RESPONSE_CACHE:
@@ -1590,133 +1667,17 @@ class RaceEngineerOrchestrator:
                         await asyncio.sleep(0.01)
                     return
 
-                # Pre-2023 Era Boundary Enforcement
                 if corner_intent["year"] < 2023:
-                    era_msg = (
-                        f"Car sensor telemetry (ECU speed, throttle, brake, gear) is digitally available for 2023–present via the OpenF1 REST API. "
-                        f"For the {corner_intent['year']} {corner_intent['grand_prix']}, high-frequency sensor telemetry is not available, "
-                        f"but official race classifications, lap times, and sector data are available in Historical Analytics."
-                    )
-                    yield format_status_event("era_boundary", era_msg)
-
-                    q_lower = user_message.lower()
-                    gp_filter = self._build_gp_sql_filter(corner_intent["grand_prix"])
-                    is_speed_question = any(
-                        w in q_lower for w in ("fastest", "faster", "quicker", "quickest", "speed", "pole", "qualifying")
-                    )
-                    if is_speed_question and any(w in q_lower for w in ("pole", "qualifying")):
-                        sql = (
-                            f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, q1, q2, q3 "
-                            f"FROM v_qualifying "
-                            f"WHERE year = {corner_intent['year']} "
-                            f"AND {gp_filter} "
-                            f"ORDER BY position ASC LIMIT 15;"
-                        )
-                        chart_title = f"{corner_intent['year']} {corner_intent['grand_prix']} Qualifying Pace"
-                    elif is_speed_question:
-                        sql = (
-                            f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, "
-                            f"fastestLapTime AS fastest_lap, fastestLapSpeed AS fastest_lap_kph, finish_time, points "
-                            f"FROM v_race_results "
-                            f"WHERE year = {corner_intent['year']} "
-                            f"AND {gp_filter} "
-                            f"ORDER BY fastestLapSpeed DESC NULLS LAST, position ASC LIMIT 15;"
-                        )
-                        chart_title = f"{corner_intent['year']} {corner_intent['grand_prix']} Fastest Laps & Classification"
-                    else:
-                        sql = (
-                            f"SELECT year, round, grand_prix, position, driver_name, driver_code, constructor, points, finish_time, grid, status "
-                            f"FROM v_race_results "
-                            f"WHERE year = {corner_intent['year']} "
-                            f"AND {gp_filter} "
-                            f"ORDER BY position ASC LIMIT 15;"
-                        )
-                        chart_title = f"{corner_intent['year']} {corner_intent['grand_prix']} Results"
-
-                    hist_res = await self.a2a.query_historical(sql=sql, chart_title=chart_title)
-
-                    if hist_res.get("success") and hist_res.get("dataset_id"):
-                        viz_res = await self.a2a.render_viz(
-                            dataset_id=hist_res["dataset_id"],
-                            user_query=user_message,
-                            domain="historical_sql",
-                            summary=chart_title,
-                        )
-
-                        research_summary = ""
-                        research_sources: List[Dict[str, Any]] = []
-                        if is_speed_question:
-                            try:
-                                yield format_status_event(
-                                    "consulting_research",
-                                    f"Checking web records for {corner_intent['year']} {corner_intent['grand_prix']} ({corner_intent['corner']})...",
-                                )
-                                res_research = await self.a2a.query_research(
-                                    query=(
-                                        f"{corner_intent['year']} {corner_intent['grand_prix']} Grand Prix "
-                                        f"{corner_intent['corner']} speed trap qualifying fastest driver telemetry"
-                                    )
-                                )
-                                if res_research.get("success"):
-                                    research_summary = res_research.get("summary", "") or ""
-                                    research_sources = res_research.get("sources", []) or []
-                            except Exception:
-                                pass
-
-                        hops = self.a2a.get_hops()
-                        yield format_trace_event(
-                            data_domain="historical",
-                            provider=hist_res.get("provider") or get_active_provider_hint(),
-                            query=hist_res["trace"].get("sql", sql),
-                            execution_time_ms=hist_res.get("execution_time_ms"),
-                            row_count=hist_res.get("row_count"),
-                            dataset_id=hist_res["dataset_id"],
-                            a2a_hops=hops,
-                            grounding_sources=research_sources,
-                            notes=f"Telemetry unavailable for pre-2023 ({corner_intent['year']}). Retrieved verified fastest-lap/classification data from DuckDB.",
-                        )
-                        hist_chart_kwargs = self._build_historical_chart_kwargs(
-                            viz_res,
-                            fallback_title=chart_title,
-                        )
-                        if hist_chart_kwargs:
-                            yield format_chart_event(**hist_chart_kwargs)
-
-                        explanation = (
-                            f"⚠️ **Telemetry Era Boundary Notice**: High-frequency car sensor telemetry (per-corner ECU speed, throttle, brake) "
-                            f"is digitally available for **2023–present** via OpenF1, so exact per-corner sensor traces for **{corner_intent['corner']}** in **{corner_intent['year']}** are not recorded in OpenF1.\n\n"
-                        )
-                        yield format_text_event(explanation)
-
-                        fb_text = hist_res.get("summary", "Official historical timings retrieved.")
-                        if research_summary:
-                            fb_text = f"{fb_text}\n\n{research_summary}"
-                        prompt = (
-                            f"User Question: '{user_message}'\n"
-                            f"Requested Corner: {corner_intent['corner']} at {corner_intent['year']} {corner_intent['grand_prix']}\n"
-                            f"Verified Historical DuckDB Data:\n{hist_res.get('summary', '')}\n\n"
-                            f"Grounded Web Context (if any):\n{research_summary or 'None available.'}\n\n"
-                            "Instructions:\n"
-                            "- Be direct and honest: state in 1 clause that per-corner ECU sensor speed at "
-                            f"{corner_intent['corner']} is not available prior to 2023.\n"
-                            "- Answer who was fastest overall from the verified DuckDB timings/speeds (quote exact lap times, km/h speeds, and finishing positions shown).\n"
-                            "- Incorporate any verified speed-trap or corner context from Grounded Web Context if present, without inventing any corner speeds.\n"
-                            "- Keep it concise (2 to 4 sentences) in authentic F1 race engineer tone."
-                        )
-                        engineer_text = ""
-                        async for chunk in self._stream_commentary_helper(prompt, fb_text, session):
-                            yield format_text_event(chunk)
-                            engineer_text += chunk
-
-                        resolved_drv = [d for d in (corner_intent["driver1"], corner_intent["driver2"]) if not str(d).startswith("AUTO")]
-                        session.add_user_message(user_message)
-                        session.add_assistant_message(explanation + engineer_text)
-                        session.update_entities(
-                            year=corner_intent["year"],
-                            grand_prix=corner_intent["grand_prix"],
-                            drivers=resolved_drv,
-                            tool="historical_sql",
-                        )
+                    async for ev in self._stream_pre2023_telemetry_gap(
+                        user_message,
+                        session,
+                        domain_label=f"per-corner ECU telemetry at {corner_intent['corner']}",
+                        year=corner_intent["year"],
+                        grand_prix=corner_intent["grand_prix"],
+                        drivers=[corner_intent["driver1"], corner_intent["driver2"]],
+                        corner=corner_intent["corner"],
+                    ):
+                        yield ev
                     return
 
                 driver_label = (
@@ -1726,7 +1687,7 @@ class RaceEngineerOrchestrator:
                 )
                 yield format_status_event(
                     "loading_telemetry",
-                    f"Delegating corner telemetry ({driver_label}) through {corner_intent['corner']} at {corner_intent['grand_prix']} to TelemetryAgent...",
+                    f"Fetching corner telemetry ({driver_label}) through {corner_intent['corner']} at {corner_intent['grand_prix']} via OpenF1...",
                 )
 
                 corner_res = await self.a2a.compare_corners(
@@ -1742,7 +1703,7 @@ class RaceEngineerOrchestrator:
                 if corner_res.get("unknown_corner") or (not corner_res.get("success") and "unknown" in str(corner_res.get("error", "")).lower()):
                     yield format_status_event(
                         "healing_corner",
-                        f"Unrecognized corner '{corner_intent['corner']}'. Delegating to ResearchAgent to cross-reference MultiViewer geometry...",
+                        f"Unrecognized corner '{corner_intent['corner']}'. Cross-referencing MultiViewer geometry...",
                     )
                     heal_res = await self.a2a.resolve_and_learn_corner(
                         circuit=corner_intent["grand_prix"],
@@ -1771,7 +1732,14 @@ class RaceEngineerOrchestrator:
                     if not corner_res.get("unknown_corner"):
                         fb_state = {"handled": False}
                         async for ev in self._stream_research_response(
-                            user_message, session, fallback_reason=full_err, outcome=fb_state
+                            user_message,
+                            session,
+                            fallback_reason=full_err,
+                            outcome=fb_state,
+                            year=corner_intent["year"],
+                            grand_prix=corner_intent["grand_prix"],
+                            corner=corner_intent["corner"],
+                            drivers=[corner_intent["driver1"], corner_intent["driver2"]],
                         ):
                             yield ev
                         if fb_state["handled"]:
@@ -1786,6 +1754,7 @@ class RaceEngineerOrchestrator:
                     user_query=user_message,
                     domain="corner_telemetry",
                     summary=corner_res.get("summary", ""),
+                    display_preferences={"chart_format": requested_format},
                 )
 
                 hops = self.a2a.get_hops()
@@ -1801,25 +1770,24 @@ class RaceEngineerOrchestrator:
                 }
                 yield format_trace_event(**trace_payload)
 
-                chart_spec = viz_res.get("figure") or corner_res.get("chart", {}).get("spec")
-                chart_meta = viz_res.get("metadata") or corner_res.get("chart", {}).get("metadata")
                 corner_caption = corner_res.get("summary", f"{corner_intent['corner']} Telemetry")
-                corner_chart_kwargs = {
-                    "chart_type": "corner_comparison",
-                    "viz_type": "corner_telemetry",
-                    "title": f"{corner_intent['year']} {corner_intent['grand_prix']} — {corner_intent['corner']}",
-                    "spec": chart_spec,
-                    "figure": chart_spec,
-                    "caption": corner_caption,
-                    "metadata": chart_meta,
-                }
+                corner_chart_kwargs = self._build_telemetry_chart_kwargs(
+                    viz_res,
+                    fallback_spec=corner_res.get("chart", {}).get("spec"),
+                    fallback_meta=corner_res.get("chart", {}).get("metadata"),
+                    default_chart_type="corner_comparison",
+                    default_viz_type="corner_telemetry",
+                    title=f"{corner_intent['year']} {corner_intent['grand_prix']} — {corner_intent['corner']}",
+                    caption=corner_caption,
+                )
                 yield format_chart_event(**corner_chart_kwargs)
 
-                # Emit mini-map if available
+                # Emit mini-map if available (only alongside plotly telemetry figure)
+                chart_meta = corner_chart_kwargs.get("metadata")
                 minimap_spec = viz_res.get("minimap") or corner_res.get("minimap", {}).get("spec")
                 minimap_caption = f"{corner_intent['grand_prix']} Track Layout"
                 minimap_kwargs = None
-                if minimap_spec:
+                if minimap_spec and corner_chart_kwargs.get("viz_type") not in ("data_table", "kpi_card"):
                     minimap_kwargs = {
                         "chart_type": "track_minimap",
                         "viz_type": "track_minimap",
@@ -1879,13 +1847,15 @@ class RaceEngineerOrchestrator:
 
             q_words = re.findall(r"\b[a-zA-Z]{3,}\b", user_message.lower())
             f1_common_terms = {
-                "f1", "race", "grand", "prix", "driver", "team", "points", "winner", "win",
-                "champion", "championship", "standings", "qualifying", "pole", "lap", "season",
-                "hamilton", "verstappen", "leclerc", "norris", "alonso", "sainz", "russell", "piastri",
-                "monza", "silverstone", "spa", "brazil", "monaco", "canada", "austria", "suzuka",
+                "formula", "race", "grand", "prix", "driver", "team", "points", "winner", "win", "won",
+                "champion", "championship", "standings", "qualifying", "pole", "lap", "season", "sprint", "circuit",
+                "hamilton", "verstappen", "leclerc", "norris", "alonso", "sainz", "russell", "piastri", "constructor",
+                "monza", "silverstone", "spa", "brazil", "monaco", "canada", "austria", "suzuka", "telemetry",
                 "results", "podium", "podiums", "fastest", "pit", "stop", "stewards", "engine"
             }
-            has_f1_context = any(w in f1_common_terms for w in q_words)
+            has_f1_context = any(w in f1_common_terms for w in q_words) or bool(
+                re.search(r"(?<!non[\s-])\b(?:f1|gp)\b", user_message.lower())
+            )
 
             if not sql_to_run:
                 # Check for ambiguous gibberish
@@ -1943,6 +1913,7 @@ class RaceEngineerOrchestrator:
                 user_query=user_message,
                 domain="historical_sql",
                 summary=hist_res.get("summary", ""),
+                display_preferences={"chart_format": requested_format},
             )
 
             hops = self.a2a.get_hops()

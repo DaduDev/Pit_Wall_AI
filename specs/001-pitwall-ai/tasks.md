@@ -398,3 +398,17 @@ flowchart TD
 2. Add User Stories 3, 4, 5 (Full-Lap, Tyres, Position) → Complete full race weekend analysis suite.
 3. Add User Stories 6, 7, 8 (Ad-hoc, Streaming, Predictions) → Complete advanced analytical suite.
 4. Run Phase 11 (Polish & Playwright E2E) → Production ready.
+
+---
+
+## Phase 12: Direct APIs, Gap-Filling Verification Pipeline & Universal Visualization Agent (Constitution v2.0.0)
+
+**Goal**: Align implementation and specs to direct DuckDB (`1950–2024`) & OpenF1 (`2023+`) REST execution without agent overhead on covered years, restrict agents (`RetrievalAgent -> VerificationAgent`) to uncovered/gap scenarios back to 1950, and route every domain through the universal Visualization Agent with custom chart format support (`bar`, `horizontal_bar`, `line`, `scatter`, `pie`, `radar`, `table`, `kpi`).
+
+- [X] T093 [P] Update constitution, `AGENTS.md`, `GEMINI.md`, `README.md`, and `specs/001-pitwall-ai/*.md` specs/contracts to Constitution v2.0.0
+- [X] T094 Implement `DirectHistoricalService` (`backend/app/data/historical_service.py`) and protected direct REST routes `/api/historical/*` and `/api/telemetry/*` (`backend/app/data/router.py`), and delegate `HistoricalSQLAgent` to `DirectHistoricalService`
+- [X] T095 Implement `RetrievalAgent` DuckDB+web evidence gathering (`backend/app/a2a/agents/research_agent.py`) and LLM `VerificationAgent` (`backend/app/a2a/agents/verification_agent.py`, `/a2a/verify`) with A2A client bindings (`backend/app/a2a/client.py`)
+- [X] T096 Upgrade `PresentationAgent` (`backend/app/a2a/agents/presentation_agent.py`) and `historical_charts.py` with `detect_requested_chart_format` and `build_custom_format_chart` across SQL, Telemetry, and `verified_research` domains
+- [X] T097 Upgrade `RaceEngineerOrchestrator` (`backend/app/agent/orchestrator.py`) to run direct DuckDB/OpenF1 + `PresentationAgent` on covered seasons and `RetrievalAgent -> VerificationAgent -> PresentationAgent` on pre-2023 telemetry and missing-data gaps
+- [X] T098 Preserve paired Plotly figure + `WebIntelligenceCard` across `useSSEStream.ts` and `ChartStage.tsx`
+- [X] T099 Add end-to-end tests in `backend/tests/test_verification_and_viz_formats.py` and verify full `pytest` and `npm --prefix frontend run build`

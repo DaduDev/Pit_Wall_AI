@@ -34,6 +34,10 @@ from backend.app.a2a.agents.presentation_agent import (
     PresentationAgent,
     get_presentation_agent,
 )
+from backend.app.a2a.agents.verification_agent import (
+    VerificationAgent,
+    get_verification_agent,
+)
 
 logger = logging.getLogger("pitwall.a2a.registry")
 
@@ -80,6 +84,28 @@ class TyreStintsRequest(BaseModel):
 
 class ResearchQueryRequest(BaseModel):
     query: str
+
+
+class RetrieveEvidenceRequest(BaseModel):
+    query: str
+    year: Optional[int] = None
+    grand_prix: Optional[str] = None
+    corner: Optional[str] = None
+    drivers: Optional[List[str]] = None
+
+
+class VerifyDataRequest(BaseModel):
+    user_query: str
+    retrieved_summary: str
+    findings: Optional[List[str]] = None
+    sources: Optional[List[Dict[str, str]]] = None
+    duckdb_rows: Optional[List[Dict[str, Any]]] = None
+    provider: str = "gemini"
+    grounded: bool = False
+    year: Optional[int] = None
+    grand_prix: Optional[str] = None
+    corner: Optional[str] = None
+    drivers: Optional[List[str]] = None
 
 
 class ResolveCornerRequest(BaseModel):
@@ -277,6 +303,51 @@ async def research_query(
     """Direct research query endpoint for ResearchAgent."""
     agent = get_research_agent()
     return agent.research_topic(req.query)
+
+
+@router.post("/research/retrieve")
+async def research_retrieve(
+    req: RetrieveEvidenceRequest,
+    _user: UserResponse = Depends(get_current_user),
+):
+    """Retrieval Agent endpoint gathering web evidence + optional DuckDB context for gaps/pre-2023."""
+    agent = get_research_agent()
+    return agent.retrieve_f1_evidence(
+        query=req.query,
+        year=req.year,
+        grand_prix=req.grand_prix,
+        corner=req.corner,
+        drivers=req.drivers,
+    )
+
+
+@router.get("/verify/.well-known/agent-card.json")
+async def verification_agent_card():
+    """Agent Card for VerificationAgent."""
+    card = VerificationAgent.get_agent_card()
+    return _card_to_json(card)
+
+
+@router.post("/verify/verify")
+async def verification_verify(
+    req: VerifyDataRequest,
+    _user: UserResponse = Depends(get_current_user),
+):
+    """LLM Verification Agent endpoint validating retrieved evidence against sources."""
+    agent = get_verification_agent()
+    return agent.verify_retrieved_data(
+        user_query=req.user_query,
+        retrieved_summary=req.retrieved_summary,
+        findings=req.findings,
+        sources=req.sources,
+        duckdb_rows=req.duckdb_rows,
+        provider=req.provider,
+        grounded=req.grounded,
+        year=req.year,
+        grand_prix=req.grand_prix,
+        corner=req.corner,
+        drivers=req.drivers,
+    )
 
 
 @router.post("/research/resolve-corner")

@@ -16,7 +16,11 @@ from a2a.types import AgentCard, AgentSkill, AgentInterface
 
 from backend.app.config import settings
 from backend.app.a2a.artifact_store import get_artifact_store
-from backend.app.charts.historical_charts import auto_build_historical_chart
+from backend.app.charts.historical_charts import (
+    auto_build_historical_chart,
+    build_custom_format_chart,
+    detect_requested_chart_format,
+)
 from backend.app.charts.plotly_theme import HUD_BG_COLOR
 
 logger = logging.getLogger("pitwall.a2a.presentation")
@@ -174,6 +178,111 @@ def _format_data_table(
     }
 
 
+def _resolve_requested_format(
+    user_query: str,
+    display_preferences: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Resolve requested chart format from display_preferences or user query text."""
+    explicit = None
+    if isinstance(display_preferences, dict):
+        explicit = display_preferences.get("chart_format") or display_preferences.get("format")
+    return detect_requested_chart_format(user_query, explicit_format=explicit)
+
+
+def _extract_telemetry_rows(active_domain: str, data: Any) -> tuple[List[Dict[str, Any]], List[str]]:
+    """Flatten telemetry metric dicts or stint lists into uniform tabular rows for custom formats."""
+    if not isinstance(data, dict):
+        return [], []
+
+    rows: List[Dict[str, Any]] = []
+    if active_domain in ("tyre_degradation", "tyre_stints"):
+        raw_stints = data.get("stints") or []
+        if isinstance(raw_stints, list):
+            rows = [r for r in raw_stints if isinstance(r, dict)]
+    else:
+        metrics = data.get("metrics") or {}
+        if isinstance(metrics, dict):
+            if any(isinstance(v, dict) for v in metrics.values()):
+                for drv, stats in metrics.items():
+                    if isinstance(stats, dict):
+                        row: Dict[str, Any] = {"driver": drv}
+                        for k, v in stats.items():
+                            if isinstance(v, (int, float, str)):
+                                row[k] = v
+                        rows.append(row)
+            else:
+                flat = {k: v for k, v in metrics.items() if isinstance(v, (int, float, str))}
+                if flat:
+                    rows.append(flat)
+        elif isinstance(metrics, list):
+            rows = [r for r in metrics if isinstance(r, dict)]
+
+    cols = list(rows[0].keys()) if rows else []
+    return rows, cols
+
+
+def _render_custom_rows_spec(
+    *,
+    requested_format: str,
+    data_rows: List[Dict[str, Any]],
+    columns: List[str],
+    title: str,
+    metadata: Dict[str, Any],
+    summary: str,
+    sql: str = "",
+    minimap: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Build a VizSpec matching an explicit user-requested chart/card format when possible."""
+    if not data_rows or requested_format == "auto":
+        return None
+
+    if requested_format == "table":
+        return VizSpec(
+            viz_type="data_table",
+            chart_type="data_table",
+            title=title,
+            figure=None,
+            data_table=_format_data_table(data_rows, columns, metadata),
+            metadata=metadata,
+            summary=summary or f"{title} ({len(data_rows)} records).",
+        ).model_dump()
+
+    if requested_format == "kpi":
+        kpi_payload = _format_kpi_card(data_rows, columns, metadata)
+        return VizSpec(
+            viz_type="kpi_card",
+            chart_type="kpi_card",
+            title=title,
+            figure=None,
+            kpi_card=kpi_payload,
+            metadata=metadata,
+            summary=summary or f"{kpi_payload['subtitle']} summary.",
+        ).model_dump()
+
+    custom_chart = build_custom_format_chart(
+        data=data_rows,
+        columns=columns,
+        chart_format=requested_format,
+        title=title,
+        sql=sql,
+    )
+    if custom_chart:
+        fig_payload = custom_chart.get("figure") or custom_chart.get("spec")
+        if isinstance(fig_payload, dict) and fig_payload.get("data"):
+            merged_meta = {**metadata, **(custom_chart.get("metadata") or {})}
+            return VizSpec(
+                viz_type="plotly_figure",
+                chart_type="plotly_figure",
+                title=title,
+                figure=fig_payload,
+                minimap=minimap,
+                metadata=merged_meta,
+                summary=summary or custom_chart.get("caption") or f"{title} ({requested_format}).",
+            ).model_dump()
+
+    return None
+
+
 class VizSpec(BaseModel):
     """Pydantic model representing a rendered visualization specification."""
     viz_type: str = Field(default="plotly_figure", description="Type: 'plotly_figure', 'kpi_card', 'data_table', 'web_intelligence_card', or 'table'")
@@ -240,6 +349,7 @@ class PresentationAgent:
         data = record.get("data")
         artifact_meta = record.get("metadata", {})
         active_domain = domain or artifact_meta.get("domain", "historical_sql")
+        requested_format = _resolve_requested_format(user_query, display_preferences)
 
         # 1. Historical SQL Domain
         if active_domain == "historical_sql":
@@ -247,6 +357,26 @@ class PresentationAgent:
             columns = artifact_meta.get("columns", [])
             data_rows = data if isinstance(data, list) else []
             clean_title = _derive_clean_title(user_query, artifact_meta, data_rows)
+
+            if requested_format != "auto" and data_rows:
+                custom_spec = _render_custom_rows_spec(
+                    requested_format=requested_format,
+                    data_rows=data_rows,
+                    columns=columns,
+                    title=clean_title,
+                    metadata={
+                        "domain": "historical_sql",
+                        "sql": sql,
+                        "row_count": len(data_rows),
+                        "mode_label": "Historical Analytics • DuckDB",
+                        "drivers": [],
+                        "requested_format": requested_format,
+                    },
+                    summary=safe_summary,
+                    sql=sql,
+                )
+                if custom_spec:
+                    return custom_spec
 
             # 1-row scalar result -> KPI Card (never empty Plotly canvas)
             if len(data_rows) == 1:
@@ -332,84 +462,79 @@ class PresentationAgent:
             )
             return spec.model_dump()
 
-        # 2. Corner Telemetry Domain
-        elif active_domain == "corner_telemetry":
+        # 2. Corner Telemetry, Full-Lap Telemetry, & Tyre Degradation Domains
+        elif active_domain in (
+            "corner_telemetry",
+            "full_lap_telemetry",
+            "full_lap",
+            "tyre_degradation",
+            "tyre_stints",
+        ):
             chart_spec = data.get("chart_spec") if isinstance(data, dict) else None
-            minimap_spec = data.get("minimap_spec") if isinstance(data, dict) else None
+            minimap_spec = (
+                data.get("minimap_spec")
+                if isinstance(data, dict) and active_domain == "corner_telemetry"
+                else None
+            )
             meta = (
                 data.get("metadata")
                 if isinstance(data, dict) and data.get("metadata")
                 else artifact_meta
             )
+
+            if requested_format != "auto":
+                telemetry_rows, telemetry_cols = _extract_telemetry_rows(active_domain, data)
+                custom_title = _derive_clean_title(user_query, meta or {}, telemetry_rows)
+                custom_spec = _render_custom_rows_spec(
+                    requested_format=requested_format,
+                    data_rows=telemetry_rows,
+                    columns=telemetry_cols,
+                    title=custom_title,
+                    metadata={**(meta or {}), "requested_format": requested_format},
+                    summary=safe_summary,
+                    minimap=minimap_spec,
+                )
+                if custom_spec:
+                    return custom_spec
+
             if not chart_spec:
                 chart_spec = {"data": [], "layout": {"paper_bgcolor": HUD_BG_COLOR, "plot_bgcolor": HUD_BG_COLOR}}
 
+            default_summaries = {
+                "corner_telemetry": "Corner telemetry comparison rendered.",
+                "full_lap_telemetry": "Full lap telemetry overlay rendered.",
+                "full_lap": "Full lap telemetry overlay rendered.",
+                "tyre_degradation": "Tyre pace degradation scatter and regression rendered.",
+                "tyre_stints": "Tyre pace degradation scatter and regression rendered.",
+            }
             spec = VizSpec(
                 viz_type="plotly_figure",
                 chart_type="plotly_figure",
                 figure=chart_spec,
                 minimap=minimap_spec,
                 metadata=meta,
-                summary=summary or "Corner telemetry comparison rendered.",
+                summary=safe_summary or default_summaries.get(active_domain, "Telemetry chart rendered."),
             )
             return spec.model_dump()
 
-        # 3. Full-Lap Telemetry Domain
-        elif active_domain in ("full_lap_telemetry", "full_lap"):
-            chart_spec = data.get("chart_spec") if isinstance(data, dict) else None
-            meta = (
-                data.get("metadata")
-                if isinstance(data, dict) and data.get("metadata")
-                else artifact_meta
-            )
-            if not chart_spec:
-                chart_spec = {"data": [], "layout": {"paper_bgcolor": HUD_BG_COLOR, "plot_bgcolor": HUD_BG_COLOR}}
-
-            spec = VizSpec(
-                viz_type="plotly_figure",
-                chart_type="plotly_figure",
-                figure=chart_spec,
-                metadata=meta,
-                summary=summary or "Full lap telemetry overlay rendered.",
-            )
-            return spec.model_dump()
-
-        # 4. Tyre Stint Degradation Domain
-        elif active_domain in ("tyre_degradation", "tyre_stints"):
-            chart_spec = data.get("chart_spec") if isinstance(data, dict) else None
-            meta = (
-                data.get("metadata")
-                if isinstance(data, dict) and data.get("metadata")
-                else artifact_meta
-            )
-            if not chart_spec:
-                chart_spec = {"data": [], "layout": {"paper_bgcolor": HUD_BG_COLOR, "plot_bgcolor": HUD_BG_COLOR}}
-
-            spec = VizSpec(
-                viz_type="plotly_figure",
-                chart_type="plotly_figure",
-                figure=chart_spec,
-                metadata=meta,
-                summary=summary or "Tyre pace degradation scatter and regression rendered.",
-            )
-            return spec.model_dump()
-
-        # 5. Research / Web Intelligence Domain
-        elif active_domain == "research":
+        # 3. Verified Research & Web Intelligence Domains
+        elif active_domain in ("verified_research", "research"):
             raw_sources = data.get("sources", []) if isinstance(data, dict) else []
-            formatted_sources = []
-            for s in raw_sources:
-                formatted_sources.append({
+            formatted_sources = [
+                {
                     "title": s.get("title", "F1 Reference"),
                     "url": s.get("url") or s.get("uri", ""),
-                })
+                }
+                for s in raw_sources
+                if isinstance(s, dict)
+            ]
 
             from backend.app.a2a.agents.research_agent import sanitize_bullets, sanitize_summary_text
             from backend.app.llm import PROVIDER_LABELS
 
             raw_bullets = data.get("findings", []) if isinstance(data, dict) else []
             bullets = sanitize_bullets(raw_bullets)
-            raw_summary = data.get("summary", summary) if isinstance(data, dict) else summary
+            raw_summary = data.get("summary", safe_summary) if isinstance(data, dict) else safe_summary
             clean_card_summary = sanitize_summary_text(raw_summary)
             is_grounded = bool(data.get("grounded")) if isinstance(data, dict) else False
             provider = (
@@ -418,9 +543,27 @@ class PresentationAgent:
                 else ("gemini" if is_grounded else "ollama_fallback")
             )
             provider_label = PROVIDER_LABELS.get(provider, PROVIDER_LABELS["ollama_fallback"])
+            verification_summary = (
+                str(data.get("verification_summary") or "").strip() if isinstance(data, dict) else ""
+            )
+            confidence = str(data.get("confidence") or "").strip() if isinstance(data, dict) else ""
+            caveat = str(data.get("caveat") or "").strip() if isinstance(data, dict) else ""
 
-            card_payload = {
-                "title": artifact_meta.get("query", user_query) or "Web Intelligence",
+            raw_title = (
+                artifact_meta.get("chart_title")
+                or artifact_meta.get("query")
+                or user_query
+                or "Verified F1 Intelligence"
+            )
+            card_title = re.sub(
+                r"\b(?:in|as)\s+(?:a\s+)?(?:horizontal\s+bar|bar|line|scatter|pie|donut|radar|spider|table|kpi)\s*(?:chart|graph|plot|card|format)?\b",
+                "",
+                str(raw_title),
+                flags=re.IGNORECASE,
+            )
+            card_title = re.sub(r"\s+", " ", card_title).strip(" ?.,:-") or "Verified F1 Intelligence"
+            card_payload: Dict[str, Any] = {
+                "title": card_title,
                 "summary": clean_card_summary,
                 "bullets": bullets,
                 "sources": formatted_sources,
@@ -428,21 +571,93 @@ class PresentationAgent:
                 "provider": provider,
                 "provider_label": provider_label,
             }
+            if verification_summary:
+                card_payload["verification_summary"] = verification_summary
+            if confidence:
+                card_payload["confidence"] = confidence
+            if caveat:
+                card_payload["caveat"] = caveat
+
+            structured_rows = data.get("structured_rows", []) if isinstance(data, dict) else []
+            fig_payload: Optional[Dict[str, Any]] = None
+            resolved_meta: Dict[str, Any] = {
+                "domain": active_domain,
+                "mode_label": "Verified F1 Intelligence" if active_domain == "verified_research" else "Web Intelligence",
+                "sources_count": len(formatted_sources),
+                "grounded": is_grounded,
+                "provider": provider,
+                "year": data.get("year") if isinstance(data, dict) else None,
+                "grand_prix": data.get("grand_prix") if isinstance(data, dict) else None,
+                "corner": data.get("corner") if isinstance(data, dict) else None,
+                "confidence": confidence or None,
+                "verification_summary": verification_summary or None,
+                "requested_format": requested_format,
+            }
+
+            if isinstance(structured_rows, list) and structured_rows:
+                row_cols = [
+                    c for c in structured_rows[0].keys() if c not in _INTERNAL_ID_COLS
+                ]
+                if requested_format == "table":
+                    return VizSpec(
+                        viz_type="data_table",
+                        chart_type="data_table",
+                        title=card_title,
+                        figure=None,
+                        data_table=_format_data_table(structured_rows, row_cols, resolved_meta),
+                        metadata=resolved_meta,
+                        summary=safe_summary or clean_card_summary,
+                    ).model_dump()
+                if requested_format == "kpi":
+                    return VizSpec(
+                        viz_type="kpi_card",
+                        chart_type="kpi_card",
+                        title=card_title,
+                        figure=None,
+                        kpi_card=_format_kpi_card(structured_rows, row_cols, resolved_meta),
+                        metadata=resolved_meta,
+                        summary=safe_summary or clean_card_summary,
+                    ).model_dump()
+
+                custom_fmt = requested_format if requested_format in {
+                    "bar", "horizontal_bar", "line", "scatter", "pie", "radar"
+                } else None
+                built_chart = (
+                    build_custom_format_chart(
+                        data=structured_rows,
+                        columns=row_cols,
+                        chart_format=custom_fmt,
+                        title=card_title,
+                    )
+                    if custom_fmt
+                    else auto_build_historical_chart(
+                        sql="",
+                        columns=row_cols,
+                        data=structured_rows,
+                        title_hint=card_title,
+                    )
+                )
+                if not built_chart:
+                    built_chart = build_custom_format_chart(
+                        data=structured_rows,
+                        columns=row_cols,
+                        chart_format="bar",
+                        title=card_title,
+                    )
+                if built_chart:
+                    candidate_fig = built_chart.get("figure") or built_chart.get("spec")
+                    if isinstance(candidate_fig, dict) and candidate_fig.get("data"):
+                        fig_payload = candidate_fig
 
             spec = VizSpec(
                 viz_type="web_intelligence_card",
                 chart_type="web_intelligence_card",
-                figure=None,
+                title=card_title,
+                figure=fig_payload,
                 web_intelligence_card=card_payload,
                 web_card=card_payload,
-                metadata={
-                    "domain": "research",
-                    "mode_label": "Web Intelligence",
-                    "sources_count": len(formatted_sources),
-                    "grounded": is_grounded,
-                    "provider": provider,
-                },
-                summary=summary or card_payload["summary"],
+                metadata=resolved_meta,
+                summary=safe_summary or card_payload["summary"],
             )
             return spec.model_dump()
 

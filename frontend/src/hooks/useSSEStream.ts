@@ -20,6 +20,9 @@ function buildChartSpecFromSSE(data: any): {
     data.viz_type || data.spec?.viz_type || data.chart_type || 'historical_sql';
   const resolvedTitle = data.title || data.spec?.title || data.caption;
 
+  const rawFigPayload =
+    data.figure || (Array.isArray(data.spec?.data) ? data.spec : {});
+
   if (
     resolvedVizType === 'web_intelligence_card' ||
     data.chart_type === 'web_intelligence_card' ||
@@ -30,8 +33,9 @@ function buildChartSpecFromSSE(data: any): {
       kind: 'chart',
       preserveMinimap: false,
       spec: {
-        viz_type: 'web_intelligence_card',
-        chart_type: 'web_intelligence_card',
+        ...rawFigPayload,
+        viz_type: resolvedVizType,
+        chart_type: data.chart_type || 'web_intelligence_card',
         title: resolvedTitle,
         web_intelligence_card:
           data.web_intelligence_card ||

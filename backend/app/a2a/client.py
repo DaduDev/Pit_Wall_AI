@@ -482,6 +482,98 @@ class A2AClient:
             )
             return {"success": False, "error": str(e)}
 
+    async def retrieve_evidence(
+        self,
+        query: str,
+        year: Optional[int] = None,
+        grand_prix: Optional[str] = None,
+        corner: Optional[str] = None,
+        drivers: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Delegate gap/pre-2023 evidence gathering to Retrieval Agent (/a2a/research/retrieve)."""
+        client = self._get_http_client()
+        endpoint = "/a2a/research/retrieve"
+        payload = {
+            "query": query,
+            "year": year,
+            "grand_prix": grand_prix,
+            "corner": corner,
+            "drivers": drivers,
+        }
+        t0 = time.perf_counter()
+        try:
+            res = await client.post(endpoint, json=payload)
+            dur = (time.perf_counter() - t0) * 1000
+            if res.status_code == 200:
+                data = res.json()
+                self.record_hop(
+                    agent_name="RetrievalAgent",
+                    endpoint=endpoint,
+                    duration_ms=dur,
+                    dataset_id=data.get("retrieval_dataset_id"),
+                    status="success" if data.get("success", True) else "error",
+                )
+                return data
+            err_msg = f"HTTP {res.status_code}: {res.text}"
+            self.record_hop(agent_name="RetrievalAgent", endpoint=endpoint, duration_ms=dur, status="error", error=err_msg)
+            return {"success": False, "error": err_msg}
+        except Exception as e:
+            dur = (time.perf_counter() - t0) * 1000
+            self.record_hop(agent_name="RetrievalAgent", endpoint=endpoint, duration_ms=dur, status="error", error=str(e))
+            return {"success": False, "error": str(e)}
+
+    async def verify_findings(
+        self,
+        user_query: str,
+        retrieved_summary: str,
+        findings: Optional[List[str]] = None,
+        sources: Optional[List[Dict[str, str]]] = None,
+        duckdb_rows: Optional[List[Dict[str, Any]]] = None,
+        provider: str = "gemini",
+        grounded: bool = False,
+        year: Optional[int] = None,
+        grand_prix: Optional[str] = None,
+        corner: Optional[str] = None,
+        drivers: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Delegate LLM verification of retrieved evidence to VerificationAgent (/a2a/verify/verify)."""
+        client = self._get_http_client()
+        endpoint = "/a2a/verify/verify"
+        payload = {
+            "user_query": user_query,
+            "retrieved_summary": retrieved_summary,
+            "findings": findings,
+            "sources": sources,
+            "duckdb_rows": duckdb_rows,
+            "provider": provider,
+            "grounded": grounded,
+            "year": year,
+            "grand_prix": grand_prix,
+            "corner": corner,
+            "drivers": drivers,
+        }
+        t0 = time.perf_counter()
+        try:
+            res = await client.post(endpoint, json=payload)
+            dur = (time.perf_counter() - t0) * 1000
+            if res.status_code == 200:
+                data = res.json()
+                self.record_hop(
+                    agent_name="VerificationAgent",
+                    endpoint=endpoint,
+                    duration_ms=dur,
+                    dataset_id=data.get("dataset_id"),
+                    status="success" if data.get("success", True) else "error",
+                )
+                return data
+            err_msg = f"HTTP {res.status_code}: {res.text}"
+            self.record_hop(agent_name="VerificationAgent", endpoint=endpoint, duration_ms=dur, status="error", error=err_msg)
+            return {"success": False, "error": err_msg}
+        except Exception as e:
+            dur = (time.perf_counter() - t0) * 1000
+            self.record_hop(agent_name="VerificationAgent", endpoint=endpoint, duration_ms=dur, status="error", error=str(e))
+            return {"success": False, "error": str(e)}
+
     async def resolve_and_learn_corner(self, circuit: str, corner_query: str) -> Dict[str, Any]:
         """
         Self-healing corner resolution: queries ResearchAgent (/a2a/research/resolve-corner)

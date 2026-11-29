@@ -11,6 +11,7 @@ from backend.app.config import settings
 from backend.app.auth.router import router as auth_router
 from backend.app.chat.router import router as chat_router
 from backend.app.a2a.registry import router as a2a_router
+from backend.app.data.router import router as data_router
 from backend.app.data.duckdb_manager import get_duckdb_manager
 from backend.app.data.fastf1_cache import configure_headless_fastf1, init_fastf1_cache
 from backend.app.llm import (
@@ -80,6 +81,7 @@ app.add_middleware(
 # Mount Routers
 app.include_router(auth_router)
 app.include_router(chat_router)
+app.include_router(data_router)
 app.include_router(a2a_router)
 
 

@@ -793,9 +793,12 @@ class OpenF1Client:
             scale = target_len / max_dist
             merged["Distance"] = merged["Distance"] * scale
 
-        # Tyre compound from stints
+        # Tyre compound from stints (non-fatal if stints endpoint unavailable during live session)
         compound = "SOFT"
-        stints = self.get_stints(session_key=session_key, driver_number=driver_number)
+        try:
+            stints = self.get_stints(session_key=session_key, driver_number=driver_number)
+        except Exception:
+            stints = []
         for s in stints:
             lap_s = s.get("lap_start", 0) or 0
             lap_e = s.get("lap_end", 999) or 999

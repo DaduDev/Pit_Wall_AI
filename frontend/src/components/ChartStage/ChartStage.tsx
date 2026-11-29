@@ -107,7 +107,7 @@ export function ChartStage({ chart, minimap, onResetChart }: ChartStageProps) {
     <>
       <div className="w-full space-y-2.5">
         {/* Metadata Bar + Fullscreen Toggle for Plotly visualizations */}
-        {!isStructuredCard && hasValidPlotlyTraces && (
+        {(!isStructuredCard || isWebCard) && hasValidPlotlyTraces && (
           <ErrorBoundary fallbackTitle="Telemetry Metadata Render Error" onReset={onResetChart}>
             <div className="flex flex-col sm:flex-row sm:items-center gap-2">
               <div className="flex-1 min-w-0">
@@ -136,7 +136,8 @@ export function ChartStage({ chart, minimap, onResetChart }: ChartStageProps) {
 
         {/* Visual Artifact Container */}
         <ErrorBoundary fallbackTitle="Telemetry Stage Error" onReset={onResetChart}>
-          <div className="w-full">
+          <div className="w-full space-y-3">
+            {hasValidPlotlyTraces && (!isStructuredCard || isWebCard) && renderPlotlyVisual(false)}
             {isWebCard ? (
               <WebIntelligenceCard card={webCardData} />
             ) : isKpiCard ? (
@@ -153,15 +154,13 @@ export function ChartStage({ chart, minimap, onResetChart }: ChartStageProps) {
                   Numeric trace data was empty for this request. See the Race Engineer summary below for details.
                 </p>
               </div>
-            ) : (
-              renderPlotlyVisual(false)
-            )}
+            ) : null}
           </div>
         </ErrorBoundary>
       </div>
 
       {/* Fullscreen Modal for Interactive Telemetry Inspection */}
-      {isFullscreen && hasValidPlotlyTraces && !isStructuredCard && (
+      {isFullscreen && hasValidPlotlyTraces && (!isStructuredCard || isWebCard) && (
         <div
           className="fixed inset-0 z-50 flex flex-col bg-[#0B0F17]/95 backdrop-blur-md p-4 sm:p-6 space-y-3"
           role="dialog"

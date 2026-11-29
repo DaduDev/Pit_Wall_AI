@@ -451,12 +451,41 @@ class CircuitCornerEngine:
         circuit_info = self.get_circuit_info(circuit_query, year=year) if circuit_query else None
         circuit_slug = circuit_info["slug"] if circuit_info else (str(circuit_query).lower() if circuit_query else None)
 
+        driver_surnames = {
+            "verstappen", "norris", "hamilton", "leclerc", "piastri", "alonso", "sainz", "russell",
+            "perez", "antonelli", "bearman", "hadjar", "bortoleto", "lawson", "tsunoda", "albon",
+            "schumacher", "senna", "prost", "lauda", "mansell", "piquet", "hakkinen", "raikkonen",
+            "vettel", "bottas", "ricciardo", "massa", "button", "rosberg", "webber", "barrichello",
+            "coulthard", "ocon", "gasly", "hulkenberg", "magnussen", "stroll", "colapinto", "doohan",
+            "fittipaldi", "berger", "alesi", "hill", "villeneuve", "clark", "fangio", "stewart",
+        }
+        try:
+            from backend.app.data.duckdb_manager import get_duckdb_manager
+            if not hasattr(self, "_driver_surnames_cache"):
+                rows = get_duckdb_manager().get_connection().execute(
+                    "SELECT DISTINCT lower(surname) FROM drivers WHERE surname IS NOT NULL"
+                ).fetchall()
+                self._driver_surnames_cache = {str(r[0]).strip() for r in rows if r and r[0]}
+            driver_surnames |= self._driver_surnames_cache
+        except Exception:
+            pass
+
         # 1. Dynamic lookup across all curated + learned nicknames (BEFORE numeric regexes)
         for entry in self._iter_known_corner_entries(circuit_slug=circuit_slug):
             nick = str(entry.get("nickname") or "").strip()
             nick_lower = nick.lower()
             if not nick_lower:
                 continue
+            entry_circuit = str(entry.get("circuit_key") or "").lower()
+            # Guard bare driver-surname nicknames (e.g. Sakhir Turn 1 "Schumacher") from matching driver comparisons elsewhere
+            if nick_lower in driver_surnames:
+                if circuit_slug and entry_circuit and entry_circuit != circuit_slug:
+                    continue
+                if not re.search(
+                    rf"\b(?:turn|corner|curva|through|into)\s+{re.escape(nick_lower)}\b|\b{re.escape(nick_lower)}\s+(?:corner|turn|chicane|bend|s)\b",
+                    q,
+                ):
+                    continue
             if re.search(rf"(?<![a-z0-9]){re.escape(nick_lower)}(?![a-z0-9])", q):
                 return nick
 
@@ -471,11 +500,9 @@ class CircuitCornerEngine:
             return None
 
         # 3. Extract uncached corner phrase ('through <Corner>', 'in <Corner> corner/of <Circuit>')
-        non_corner_tokens = {
+        non_corner_tokens = driver_surnames | {
             "the", "a", "an", "lap", "full lap", "entire lap", "whole lap", "telemetry", "qualifying",
             "race", "sprint", "practice", "fp1", "fp2", "fp3", "session", "sector", "traffic",
-            "verstappen", "norris", "hamilton", "leclerc", "piastri", "alonso", "sainz", "russell",
-            "perez", "antonelli", "bearman", "hadjar", "bortoleto", "lawson", "tsunoda", "albon",
         }
         phrase_patterns = [
             r"\b(?:through|into)\s+(?:the\s+)?([a-z0-9][a-z0-9'\-\s]{1,35}?)(?=\s+(?:at|in|on|during|for|of|gp|grand\s+prix|\d{4})\b|$)",

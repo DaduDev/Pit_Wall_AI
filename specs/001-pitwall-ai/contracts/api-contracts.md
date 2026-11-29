@@ -1,247 +1,72 @@
 # API Contracts: PitWall AI
 
-**Feature**: 001-pitwall-ai | **Date**: 2026-11-22
+**Feature**: `001-pitwall-ai` | **Updated**: 2026-11-29 (Constitution v2.0.0 & Supabase Auth)
 
 ## Base URL
-
-```
-http://localhost:8000/api
-```
-
-## Authentication
-
-### POST /api/auth/login
-
-Authenticate a user and receive a session token.
-
-**Request Body**:
-```json
-{
-  "email": "string",
-  "password": "string"
-}
+```text
+http://localhost:8000
 ```
 
-**Response 200**:
-```json
-{
-  "token": "string (JWT)",
-  "user_id": "string (UUID)",
-  "expires_at": "string (ISO 8601)"
-}
-```
+## Authentication (Stateless Supabase Bearer JWT)
 
-**Response 401**:
-```json
-{
-  "error": "Invalid credentials"
-}
-```
+All protected routes require `Authorization: Bearer <supabase_access_token>` verified via `PyJWT` + `{SUPABASE_URL}/auth/v1/.well-known/jwks.json` (`audience="authenticated"`). Sign-up, sign-in, and refresh happen client-side via `@supabase/supabase-js`.
 
-### POST /api/auth/register
-
-Create a new user account.
-
-**Request Body**:
-```json
-{
-  "email": "string",
-  "password": "string"
-}
-```
-
-**Response 201**:
-```json
-{
-  "user_id": "string (UUID)",
-  "email": "string"
-}
-```
-
-**Response 409**:
-```json
-{
-  "error": "Email already registered"
-}
-```
+- `GET /health` & `GET /api/health` → Public HTTP 200 readiness check (`duckdb_ready`, `openf1_cache_dir`, `active_providers`).
+- `GET /api/auth/me` → Protected; returns `{id, email, display_name, role}`.
 
 ---
 
-## Chat (SSE Streaming)
+## Direct Historical & Telemetry APIs (No Retrieval/Verification Agent Overhead)
 
-### POST /api/chat/stream
-
-Send a natural-language question and receive a streaming response via Server-Sent Events.
-
-**Headers**:
-```
-Authorization: Bearer <JWT token>
-Content-Type: application/json
-Accept: text/event-stream
-```
-
-**Request Body**:
+### `POST /api/historical/query` *(Protected)*
+Executes direct DuckDB read-only SQL (or NL-to-SQL when `question` is supplied) and optionally passes results through the Visualization Agent.
 ```json
 {
-  "message": "string",
-  "session_id": "string (UUID, optional — omit to start new session)"
+  "question": "Who won the 2023 Bahrain Grand Prix?",
+  "sql": null,
+  "chart_format": "auto"
+}
+```
+Response includes `success`, `dataset_id`, `row_count`, `columns`, `data`, `chart` (`viz_type`, `figure` / `kpi_card` / `data_table`), and `sql`.
+
+### `POST /api/telemetry/compare-corners` *(Protected)*
+Direct OpenF1 `2023+` corner comparison + NumPy 1m slicing + Visualization Agent.
+```json
+{
+  "year": 2024,
+  "grand_prix": "Silverstone",
+  "corner": "Copse",
+  "driver_1": "VER",
+  "driver_2": "NOR",
+  "session_type": "Q",
+  "chart_format": "auto"
 }
 ```
 
-**Response**: `text/event-stream` with the following event types:
+### `POST /api/telemetry/compare-lap` *(Protected)*
+Direct OpenF1 `2023+` full-lap 5m overlay + Visualization Agent.
 
-#### Event: `session`
-Emitted once at the start. Provides the session ID for follow-up messages.
-```
-event: session
-data: {"session_id": "uuid-string"}
-```
-
-#### Event: `status`
-Emitted during data loading/computation. Provides streaming progress messages.
-```
-event: status
-data: {"message": "Loading 2023 Belgian GP Qualifying session…"}
-```
-
-#### Event: `text`
-Emitted for natural-language commentary from the AI race engineer.
-```
-event: text
-data: {"content": "Verstappen brakes 12 meters later than Leclerc into Eau Rouge…", "done": false}
-```
-When `done: true`, the text stream is complete.
-
-#### Event: `chart`
-Emitted when a visualization or structured HUD card is ready. Always preserves top-level `viz_type`.
-```
-event: chart
-data: {
-  "chart_id": "string",
-  "viz_type": "corner_telemetry | full_lap | tyre_stints | historical_sql | kpi_card | data_table | web_intelligence_card",
-  "chart_type": "corner_comparison | full_lap_comparison | tyre_degradation | historical_sql | kpi_card | data_table | web_intelligence_card",
-  "title": "Speed Comparison: VER vs LEC — Eau Rouge (2023 Belgian GP Q)",
-  "caption": "string",
-  "spec": { <Plotly figure JSON, KPI card spec, Data Table spec, or Web Intelligence card spec> },
-  "figure": { <Plotly figure JSON when applicable> },
-  "kpi_card": {
-    "subtitle": "2021 Brazilian Grand Prix",
-    "metrics": [{"label": "Winner", "value": "Lewis Hamilton"}]
-  },
-  "data_table": {
-    "subtitle": "string",
-    "columns": ["..."],
-    "rows": [{"...": "..."}]
-  },
-  "web_intelligence_card": {
-    "title": "string",
-    "summary": "string",
-    "bullets": ["..."],
-    "sources": [{"title": "string", "url": "string"}]
-  },
-  "metadata": {
-    "grand_prix": "Belgian Grand Prix",
-    "year": 2023,
-    "session": "Qualifying",
-    "drivers": ["VER", "LEC"],
-    "driver_1_lap_time": "1:12.000 (optional for full_lap)",
-    "driver_2_lap_time": "1:12.000 (optional for full_lap)",
-    "faster_driver": "RUS (optional for full_lap)",
-    "laps": [1, 1],
-    "compounds": ["SOFT", "SOFT"],
-    "weather": "Dry"
-  }
-}
-```
-
-#### Event: `trace`
-Emitted with provenance data for the Engineering Trace panel.
-```
-event: trace
-data: {
-  "data_domain": "historical | telemetry | research | mixed",
-  "provider": "gemini | ollama_fallback | cache",
-  "query": "SELECT ... FROM v_race_results WHERE ...",
-  "dataset_id": "uuid-string",
-  "a2a_hops": [ ... ],
-  "grounding_sources": [{"title": "string", "url": "string"}],
-  "grounded": true,
-  "telemetry_params": {
-    "year": 2023,
-    "grand_prix": "Belgian Grand Prix",
-    "session": "Q",
-    "drivers": ["VER", "LEC"],
-    "laps": [1, 1],
-    "channels": ["Speed", "Throttle", "Brake", "nGear"],
-    "corner": "Eau Rouge",
-    "slice_range_m": [-200, 200]
-  },
-  "python_code": "# (only for ad-hoc Tier 2 charts)\nimport numpy as np\n..."
-}
-```
-
-#### Event: `error`
-Emitted on failure.
-```
-event: error
-data: {
-  "error": "string",
-  "error_type": "data_unavailable | boundary_2018 | timeout | sandbox_violation | auth_expired | unknown",
-  "suggestion": "string (optional — alternative analysis suggestion)"
-}
-```
-
-#### Event: `done`
-Emitted once at the end of the response. Signals the client to close the SSE connection.
-```
-event: done
-data: {}
-```
+### `POST /api/telemetry/tyre-stints` *(Protected)*
+Direct OpenF1 `2023+` tyre degradation & stint timeline + Visualization Agent.
 
 ---
 
-## Health Check
+## Gap-Filling Agents & Universal Visualization
 
-### GET /api/health
+### `POST /a2a/research/query` *(Protected — Retrieval Agent)*
+Retrieves grounded web evidence (cached/Google Search Grounding + FastF1/DuckDB context when relevant) for uncovered years (`< 2023` telemetry, post-2024 seasons, incidents, rules).
 
-**Response 200**:
-```json
-{
-  "status": "ok",
-  "duckdb": "connected",
-  "fastf1_cache": "ready",
-  "tables_loaded": 10,
-  "views_created": 4
-}
-```
+### `POST /a2a/verify/verify` *(Protected — Verification Agent)*
+Fact-checks retrieved evidence via LLM against citations, rejecting unsupported claims and returning `{success, dataset_id, verified, confidence, verified_summary, verified_facts, structured_rows, sources}`.
+
+### `POST /a2a/viz/render` *(Protected — Visualization Agent)*
+Accepts `{dataset_id, user_query, domain, summary, requested_format?}` and builds dark `#0B0F17` visual artifacts (`bar`, `line`, `scatter`, `pie`, `table`, `kpi`, `radar`, or standard HUD defaults).
 
 ---
 
-## SSE Event Type Summary
+## Chat (SSE Streaming): `POST /api/chat/stream` *(Protected)*
 
-| Event | Purpose | Cardinality |
-|-------|---------|-------------|
-| `session` | Provide session ID | Exactly once |
-| `status` | Streaming progress | 0–N |
-| `text` | AI commentary | 1–N (last has `done: true`) |
-| `chart` | Plotly visualization | 0–N |
-| `trace` | Engineering Trace | Exactly once |
-| `error` | Error information | 0–1 |
-| `done` | End of response | Exactly once |
-
-## Error Codes
-
-| error_type | HTTP Context | Description |
-|------------|--------------|-------------|
-| `data_unavailable` | 200 (SSE) | Requested data not found in DuckDB or FastF1 |
-| `boundary_2018` | 200 (SSE) | Telemetry requested for pre-2018 season |
-| `timeout` | 200 (SSE) | Sandbox execution or FastF1 load exceeded timeout |
-| `sandbox_violation` | 200 (SSE) | Ad-hoc Python attempted forbidden operation |
-| `auth_expired` | 401 | JWT token expired or invalid |
-| `unknown` | 200 (SSE) | Unexpected server error |
-
-## Request/Response Size Limits
-
-- Maximum message length: 2000 characters
-- Maximum Plotly JSON payload: 5 MB per chart event
-- SSE connection timeout: 120 seconds (covers worst-case telemetry load + computation)
+Streams events in strict order (`session` → `status` → internal `trace` → `chart` → `text` → `done`):
+- **Covered DuckDB / OpenF1 2023+ queries** run directly (`Direct Historical` / `Direct Telemetry`) → `VisualizationAgent` → Race Engineer commentary.
+- **Uncovered queries (`< 2023` telemetry like `2015`/`2017`, missing sessions, post-2024 races)** run `RetrievalAgent` → `VerificationAgent` → `VisualizationAgent` → Race Engineer commentary.
+- Top-level `chart.viz_type` covers `"corner_telemetry"`, `"full_lap"`, `"tyre_stints"`, `"historical_sql"`, `"kpi_card"`, `"data_table"`, `"plotly_chart"`, and `"web_intelligence_card"`.

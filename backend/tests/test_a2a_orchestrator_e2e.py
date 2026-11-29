@@ -228,7 +228,7 @@ def test_e2e_historical_sql_brazil_2021(client, auth_header):
 
 def test_e2e_web_research_incident(client, auth_header):
     """
-    Asserts research inquiry hops through ResearchAgent + PresentationAgent,
+    Asserts research inquiry hops through RetrievalAgent + VerificationAgent + PresentationAgent,
     preserves top-level viz_type == 'web_intelligence_card', and returns clickable source URLs.
     """
     res = client.post(
@@ -240,12 +240,13 @@ def test_e2e_web_research_incident(client, auth_header):
     events = parse_sse_events(res.text)
 
     trace_event = next(e[1] for e in events if e[0] == "trace")
-    assert trace_event["data_domain"] == "research"
+    assert trace_event["data_domain"] == "verified_research"
     assert trace_event.get("dataset_id") is not None
 
     hops = trace_event.get("a2a_hops", [])
     hop_agents = [h["agent_name"] for h in hops]
-    assert "ResearchAgent" in hop_agents
+    assert "RetrievalAgent" in hop_agents
+    assert "VerificationAgent" in hop_agents
     assert "PresentationAgent" in hop_agents
 
     chart_event = next(e[1] for e in events if e[0] == "chart")
@@ -329,7 +330,8 @@ def test_e2e_telemetry_miss_falls_back_to_research_agent(client, auth_header, mo
     chart_event = next(e[1] for e in events if e[0] == "chart")
     assert chart_event["viz_type"] == "web_intelligence_card"
     trace_event = next(e[1] for e in events if e[0] == "trace")
-    assert trace_event["data_domain"] == "research"
+    assert trace_event["data_domain"] == "verified_research"
     hop_agents = [h["agent_name"] for h in trace_event.get("a2a_hops", [])]
-    assert "ResearchAgent" in hop_agents
+    assert "RetrievalAgent" in hop_agents
+    assert "VerificationAgent" in hop_agents
     assert "PresentationAgent" in hop_agents
