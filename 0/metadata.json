@@ -1,0 +1,72 @@
+{
+  "cli_version": "0.13.4",
+  "checkpoint_id": "01M8M4GJKTN4CY95Q2V9ABENA7",
+  "session_id": "e52e5399-a9e6-4189-b2f6-798ed5d0de03",
+  "strategy": "manual-commit",
+  "created_at": "2026-11-29T17:09:25.8044054Z",
+  "branch": "master",
+  "checkpoints_count": 4,
+  "save_step_count": 5,
+  "files_touched": [
+    ".specify/memory/constitution.md",
+    "AGENTS.md",
+    "GEMINI.md",
+    "README.md",
+    "backend/app/a2a/agents/historical_agent.py",
+    "backend/app/a2a/agents/presentation_agent.py",
+    "backend/app/a2a/agents/research_agent.py",
+    "backend/app/a2a/client.py",
+    "backend/app/a2a/registry.py",
+    "backend/app/agent/orchestrator.py",
+    "backend/app/charts/historical_charts.py",
+    "backend/app/data/circuit_corners.py",
+    "backend/app/data/openf1_client.py",
+    "backend/app/main.py",
+    "backend/tests/test_a2a_orchestrator_e2e.py",
+    "backend/tests/test_live_testing_bug_fixes.py",
+    "backend/tests/test_openf1_telemetry.py",
+    "frontend/src/components/ChartStage/ChartStage.tsx",
+    "frontend/src/hooks/useSSEStream.ts",
+    "specs/001-pitwall-ai/contracts/api-contracts.md",
+    "specs/001-pitwall-ai/data-model.md",
+    "specs/001-pitwall-ai/plan.md",
+    "specs/001-pitwall-ai/quickstart.md",
+    "specs/001-pitwall-ai/research.md",
+    "specs/001-pitwall-ai/spec.md",
+    "specs/001-pitwall-ai/tasks.md"
+  ],
+  "agent": "Antigravity",
+  "model": "",
+  "turn_id": "32669ea09502",
+  "token_usage": {
+    "input_tokens": 2439400,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 32263714,
+    "output_tokens": 162811,
+    "api_call_count": 140
+  },
+  "session_token_usage": {
+    "input_tokens": 17390358,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 388787405,
+    "output_tokens": 1887090,
+    "api_call_count": 2437
+  },
+  "redaction": {
+    "replacements": 219,
+    "layers": {
+      "betterleaks": 87,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 112,
+      "credentialed_uri": 0,
+      "entropy": 66,
+      "key_context": 0,
+      "provider_token": 1,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 52
+  }
+}
