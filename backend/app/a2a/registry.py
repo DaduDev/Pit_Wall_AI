@@ -38,6 +38,10 @@ from backend.app.a2a.agents.verification_agent import (
     VerificationAgent,
     get_verification_agent,
 )
+from backend.app.a2a.agents.routing_agent import (
+    RoutingAgent,
+    get_routing_agent,
+)
 
 logger = logging.getLogger("pitwall.a2a.registry")
 
@@ -47,6 +51,13 @@ router = APIRouter(prefix="/a2a", tags=["A2A Agents"])
 # ---------------------------------------------------------------------------
 # Request Models
 # ---------------------------------------------------------------------------
+
+class RouteQueryRequest(BaseModel):
+    query: str
+    has_prior_turns: bool = False
+    session_entities: Optional[Dict[str, Any]] = None
+    conversation_summary: str = ""
+
 
 class HistoricalQueryRequest(BaseModel):
     sql: Optional[str] = None
@@ -431,3 +442,29 @@ async def presentation_rpc(
     if "id" in body:
         return {"jsonrpc": "2.0", "result": result, "id": body["id"]}
     return result
+
+
+# ---------------------------------------------------------------------------
+# 5. Intent & Constraint Routing Agent Endpoints (/a2a/route)
+# ---------------------------------------------------------------------------
+
+@router.get("/route/.well-known/agent-card.json")
+async def routing_agent_card():
+    """Agent Card for RoutingAgent."""
+    card = RoutingAgent.get_agent_card()
+    return _card_to_json(card)
+
+
+@router.post("/route/route")
+async def route_user_query(
+    req: RouteQueryRequest,
+    _user: UserResponse = Depends(get_current_user),
+):
+    """Hybrid Intent & Constraint Router selecting conversation, off-topic, cache, direct API, or gap agents."""
+    decision = get_routing_agent().classify_and_route(
+        req.query,
+        has_prior_turns=req.has_prior_turns,
+        session_entities=req.session_entities,
+        conversation_summary=req.conversation_summary,
+    )
+    return decision.model_dump()

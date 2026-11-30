@@ -33,6 +33,7 @@ from google.adk.agents.llm_agent import LlmAgent
 from backend.app.config import settings, build_thinking_config, is_unsupported_thinking_error
 from backend.app.llm import stream_with_failover, get_active_provider_hint
 from backend.app.agent.prompts.system import RACE_ENGINEER_SYSTEM_PROMPT
+from backend.app.a2a.agents.routing_agent import DEFAULT_CLARIFY_REPLY, DEFAULT_OFF_TOPIC_REPLY
 from backend.app.a2a.client import A2AClient, get_a2a_client
 from backend.app.charts.historical_charts import detect_requested_chart_format
 from backend.app.data.circuit_corners import get_circuit_corner_engine
@@ -1341,10 +1342,102 @@ class RaceEngineerOrchestrator:
 
         try:
             # ==========================================
-            # ROUTE 0: Web Research & Incident Inquiries
+            # STAGE 0: Intent & Constraint Routing Agent
             # ==========================================
-            if self._parse_research_intent(user_message):
-                async for ev in self._stream_research_response(user_message, session):
+            last_ent = getattr(session, "last_entities", None)
+            session_ent_dict = (
+                {
+                    "year": last_ent.year,
+                    "grand_prix": last_ent.grand_prix,
+                    "circuit_key": last_ent.circuit_key,
+                    "drivers": list(last_ent.drivers or []),
+                    "corner": last_ent.corner,
+                }
+                if last_ent
+                else {}
+            )
+            route_decision = await self.a2a.route_query(
+                user_message,
+                has_prior_turns=bool(getattr(session, "turns", None)),
+                session_entities=session_ent_dict,
+            )
+            route_name = route_decision.get("route", "fallback")
+            route_constraints = route_decision.get("constraints") or {}
+            if route_constraints.get("requested_format"):
+                requested_format = str(route_constraints["requested_format"])
+
+            if route_name == "greeting":
+                yield format_status_event("routing", "Tuning pit-wall radio...")
+                yield format_trace_event(
+                    data_domain="conversation",
+                    provider="routing_agent",
+                    confidence=route_decision.get("confidence", 0.99),
+                    a2a_hops=self.a2a.get_hops(),
+                    notes=route_decision.get("reason") or "Conversational greeting handled without DB or chart.",
+                )
+                fb_greeting = (
+                    route_decision.get("conversational_reply")
+                    or "Copy that, radio check loud and clear! I'm your PitWall F1 Race Engineer. Ask me about any Formula 1 race result, championship standings (1950–present), or car telemetry comparison (2023+ corners, full laps, and tyre stints) whenever you're ready."
+                )
+                greeting_prompt = (
+                    f"User Message: '{user_message}'\n"
+                    "Instructions:\n"
+                    "- Reply warmly and naturally in 1 to 2 short sentences as an F1 PitWall Race Engineer.\n"
+                    "- Acknowledge the greeting or help question directly and invite their Formula 1 question (historical stats, race strategy, or telemetry).\n"
+                    "- Do NOT invent race results or statistics."
+                )
+                engineer_text = ""
+                async for chunk in self._stream_commentary_helper(greeting_prompt, fb_greeting, session):
+                    yield format_text_event(chunk)
+                    engineer_text += chunk
+                session.add_user_message(user_message)
+                session.add_assistant_message(engineer_text)
+                return
+
+            if route_name == "off_topic":
+                yield format_status_event("routing", "Checking Formula 1 domain scope...")
+                yield format_trace_event(
+                    data_domain="off_topic",
+                    provider="routing_agent",
+                    confidence=route_decision.get("confidence", 0.95),
+                    a2a_hops=self.a2a.get_hops(),
+                    notes=route_decision.get("reason") or "Non-F1 query politely redirected to general web chatbots.",
+                )
+                off_topic_text = route_decision.get("conversational_reply") or DEFAULT_OFF_TOPIC_REPLY
+                yield format_text_event(off_topic_text)
+                session.add_user_message(user_message)
+                session.add_assistant_message(off_topic_text)
+                return
+
+            if route_name == "clarify":
+                yield format_trace_event(
+                    data_domain="clarification",
+                    provider="routing_agent",
+                    confidence=route_decision.get("confidence", 0.75),
+                    a2a_hops=self.a2a.get_hops(),
+                    notes=route_decision.get("reason") or "Ambiguous prompt clarified without fallback SQL.",
+                )
+                clarify_text = route_decision.get("conversational_reply") or DEFAULT_CLARIFY_REPLY
+                yield format_text_event(clarify_text)
+                session.add_user_message(user_message)
+                session.add_assistant_message(clarify_text)
+                return
+
+            # ==========================================
+            # ROUTE 0: Agent Gap Pipeline / Web Research
+            # ==========================================
+            if (
+                (route_name == "agent_gap_pipeline" and not route_decision.get("telemetry_mode"))
+                or self._parse_research_intent(user_message)
+            ):
+                async for ev in self._stream_research_response(
+                    user_message,
+                    session,
+                    year=route_constraints.get("year"),
+                    grand_prix=route_constraints.get("grand_prix"),
+                    corner=route_constraints.get("corner"),
+                    drivers=route_constraints.get("drivers"),
+                ):
                     yield ev
                 return
 

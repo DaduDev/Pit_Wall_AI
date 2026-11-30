@@ -215,6 +215,8 @@ def test_orchestrator_kills_phantom_sql_query(auth_header):
         assert (
             "clarify" in lower_out
             or "please specify" in lower_out
+            or "chatbot" in lower_out
+            or "only talk about" in lower_out
             or "noise on the radio" in lower_out
             or "proper query" in lower_out
             or "zero data" in lower_out

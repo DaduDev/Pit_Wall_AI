@@ -2,21 +2,16 @@
 ╔══════════════════════════════════════════════════════════════╗
 ║                   SYNC IMPACT REPORT                        ║
 ╠══════════════════════════════════════════════════════════════╣
-║ Version Change : 1.0.0 → 2.0.0 (core intent alignment)      ║
+║ Version Change : 2.0.0 → 2.1.0 (Intent & Routing Agent)     ║
 ║                                                             ║
 ║ Modified Principles:                                        ║
 ║   - II. Data Domain & Direct-vs-Agent Routing Separation     ║
-║   - IV. Source-Grounded Verification & Clean UI Presentation ║
-║   - V.  Automated Verification (OpenF1 2023+ & Agent Gap)   ║
+║   - V.  Automated Verification                               ║
 ║                                                             ║
 ║ Added / Updated Sections:                                   ║
-║   - Direct Historical (DuckDB) & Direct Telemetry (OpenF1    ║
-║     2023+) APIs without unnecessary agent indirection       ║
-║   - Two-Stage Agent Gap Pipeline (Retrieval Agent -> LLM     ║
-║     Verification Agent) for pre-2023 telemetry & missing data║
-║   - Universal Visualization Agent (user-requested chart      ║
-║     formats + standard #0B0F17 HUD fallback) across all flows║
-║   - Clean User HUD (Visualization + Race Engineer Summary)   ║
+║   - Hybrid Intent & Constraint Routing Agent (`RoutingAgent`)║
+║   - Conversational greetings & F1-only scope guardrails      ║
+║     (no accidental SQL queries or charts on chat/off-topic)  ║
 ╚══════════════════════════════════════════════════════════════╝
 -->
 
@@ -37,15 +32,19 @@ or invent telemetry numbers from parametric memory.
 
 **Rationale**: Motorsport analysis demands strict numerical fidelity whether using live 2023+ sensor streams or historical 1950–2022 records.
 
-### II. Direct Data APIs vs. Agent Gap-Filling Separation
+### II. Hybrid Intent Routing & Direct-vs-Agent Separation
 
-Architectural complexity is strictly scoped to where intelligence is actually required:
+Every incoming user message first passes through the **Intent & Routing Agent (`RoutingAgent`, `/a2a/route`)**, which inspects the prompt, conversation context, cache availability, and season/telemetry constraints using hybrid classification (instant deterministic rules + fast structured LLM fallback):
 
-| Path | Covered Scope | Execution Model |
+| Route | Trigger Scope | Execution Model |
 |---|---|---|
-| **Direct Historical API** | 1950–2024 structured records (`v_race_results`, `v_qualifying`, `v_pit_stops`, `v_driver_standings`, `v_constructor_standings`) | Direct DuckDB SQL (plus lightweight NL-to-SQL for free-form queries) → **Visualization Agent** |
-| **Direct Telemetry API** | 2023–present car telemetry & tyre stints (OpenF1 REST API + NumPy interpolation) | Direct OpenF1 REST API + Python/NumPy math → **Visualization Agent** (no retrieval/verification agents needed) |
-| **Agent Gap Pipeline** | Any year/event outside DuckDB or OpenF1 coverage (e.g., 1950–2022 telemetry like 2015 or 2017 corner speed comparisons, 2025/2026 unrecorded events, regulations, incidents) | **Retrieval Agent** (Web Grounding / FastF1 / DuckDB context) → **Verification Agent (LLM)** → **Visualization Agent** |
+| **Conversational Chat** (`greeting`) | Greetings, thanks, capability/help prompts (`"Hi"`, `"What can you do?"`) | Friendly F1 Race Engineer reply only (zero DB queries, zero charts) |
+| **Off-Topic Refusal** (`off_topic`) | Non-F1 topics (coding, cooking, other sports, general trivia) | Polite F1-only scope explanation directing users to general web chatbots (zero DB/charts) |
+| **Cache Hit** (`cache`) | Repeat standalone F1 queries present in `QueryResponseCache` | Serve cached verified figure + commentary immediately |
+| **Direct Historical API** (`direct_historical`) | 1950–2024 structured records (`v_race_results`, `v_qualifying`, `v_pit_stops`, standings) | Direct DuckDB SQL (plus lightweight NL-to-SQL) → **Visualization Agent** |
+| **Direct Telemetry API** (`direct_telemetry`) | 2023–present car telemetry & tyre stints (OpenF1 REST API + NumPy interpolation) | Direct OpenF1 REST API + Python/NumPy math → **Visualization Agent** |
+| **Agent Gap Pipeline** (`agent_gap_pipeline`) | Years/events outside DuckDB or OpenF1 coverage (e.g., 1950–2022 telemetry, 2025/2026 unrecorded events, rules/incidents) | **Retrieval Agent** → **Verification Agent (LLM)** → **Visualization Agent** |
+| **Clarification** (`clarify`) | Under-constrained F1 queries missing circuit/year/drivers | Ask a focused Race Engineer follow-up (never guess random fallback SQL) |
 
 - Queries inside DuckDB (1950–2024) or OpenF1 (2023+) coverage MUST execute directly via backend data/telemetry APIs without unnecessary retrieval or verification agent hops.
 - PitWall AI MUST answer questions for any season since **1950** cleanly—escalating pre-2023 telemetry and missing-data queries through **Retrieval Agent → Verification Agent → Visualization Agent** rather than refusing the user with an empty dead-end.
@@ -94,4 +93,4 @@ Every visualization MUST preserve accurate event metadata (Grand Prix name, seas
 - This constitution supersedes prior ad-hoc design assumptions for PitWall AI.
 - Complexity MUST stay justified: prefer direct APIs when deterministic data exists (DuckDB / OpenF1 2023+); reserve AI agents for retrieval gaps, LLM verification, and flexible visualization.
 
-**Version**: 2.0.0 | **Ratified**: 2026-11-22 | **Last Amended**: 2026-11-29
+**Version**: 2.1.0 | **Ratified**: 2026-11-22 | **Last Amended**: 2026-11-30

@@ -6,19 +6,25 @@
 - **Core Spec**: [specs/001-pitwall-ai/spec.md](specs/001-pitwall-ai/spec.md)
 - **Implementation Plan**: [specs/001-pitwall-ai/plan.md](specs/001-pitwall-ai/plan.md)
 - **Auth Spec**: [specs/002-real-user-auth/spec.md](specs/002-real-user-auth/spec.md)
+- **Intent & Routing Spec**: [specs/003-intent-routing-agent/spec.md](specs/003-intent-routing-agent/spec.md)
 - **Constitution**: [.specify/memory/constitution.md](.specify/memory/constitution.md)
 
 ---
 
-## Non-Negotiable Architecture & Constitution Principles (v2.0.0)
+## Non-Negotiable Architecture & Constitution Principles (v2.1.0)
 
 1. **Zero-Hallucination & Sourced Truth**:
    - The LLM MUST NEVER invent statistics, lap times, or ECU telemetry values from memory.
    - Numbers MUST come from DuckDB SQL (`1950–2024`), OpenF1 + NumPy (`2023–present`), or the **Retrieval Agent → Verification Agent (LLM)** pipeline grounded in cited web/archive/FastF1 sources.
-2. **Direct APIs First — Agents Only for Gaps, Verification & Visualization**:
-   - **Direct Historical API (`1950–2024` DuckDB)**: Execute SQL directly (using lightweight NL-to-SQL when needed) without Retrieval/Verification agent overhead.
-   - **Direct Telemetry API (`2023–present` OpenF1)**: Execute OpenF1 REST calls + deterministic NumPy spatial math directly via REST/service APIs without Retrieval/Verification agent overhead.
-   - **Gap-Filling Agent Pipeline (`< 2023` telemetry e.g. 2015/2017/2018, missing OpenF1 sessions, or post-2024/off-dataset questions)**:
+2. **Intent & Routing Agent First (`RoutingAgent`, `/a2a/route`) — Direct APIs vs. Gap Agents**:
+   - **Routing Agent (`RoutingAgent`)** classifies every incoming chat turn using hybrid two-tier classification (instant deterministic rules + fast structured LLM fallback) paired with cache & era constraints:
+     - **Greetings / PitWall Help (`greeting`)**: Conversational Race Engineer prose only (`"Hi"`, `"Thanks"`, `"What can you do?"`) — **zero charts, zero SQL/OpenF1 calls**.
+     - **Non-F1 Off-Topic (`off_topic`)**: Polite F1-only scope notice redirecting users to general web chatbots — **zero charts, zero SQL/OpenF1/Retrieval calls**.
+     - **Clarification (`clarify`)**: Under-constrained F1 queries missing key targets — asks for clarification instead of guessing fallback SQL.
+     - **Cache Hit (`cache`)**: Serves verified standalone cache matches immediately.
+   - **Direct Historical API (`direct_historical`, `1950–2024` DuckDB)**: Execute SQL directly (using lightweight NL-to-SQL when needed) without Retrieval/Verification agent overhead.
+   - **Direct Telemetry API (`direct_telemetry`, `2023–present` OpenF1)**: Execute OpenF1 REST calls + deterministic NumPy spatial math directly without Retrieval/Verification agent overhead.
+   - **Gap-Filling Agent Pipeline (`agent_gap_pipeline`, `< 2023` telemetry e.g. 2015/2017/2018, missing OpenF1 sessions, or post-2024/off-dataset questions)**:
      1. **Retrieval Agent (`RetrievalAgent`)** gathers evidence via Web Search Grounding, cached research, DuckDB speed/qualifying context, and FastF1 (if cached/reachable for 2018–2022).
      2. **Verification Agent (`VerificationAgent`)** uses the LLM to fact-check retrieved claims against sources, verify numbers, reject ungrounded claims, and structure verified metrics.
 3. **Universal Visualization Agent (`PresentationAgent` / Visualization Agent)**:
@@ -39,7 +45,7 @@
 ## Technical Stack
 
 ### Backend (`backend/`)
-- **Runtime**: Python 3.12+ / FastAPI + SSE streaming (`POST /api/chat/stream`) + Direct REST routes (`/api/historical/*`, `/api/telemetry/*`) + Specialist routes (`/a2a/*`, `/a2a/verify`)
+- **Runtime**: Python 3.12+ / FastAPI + SSE streaming (`POST /api/chat/stream`) + Direct REST routes (`/api/historical/*`, `/api/telemetry/*`) + Specialist routes (`/a2a/route`, `/a2a/*`, `/a2a/verify`)
 - **LLM Cascade (`backend/app/llm/`)**: Gemini primary → Groq → OpenRouter → local Ollama (disabled when `APP_ENV=production`) with 429 circuit breakers
 - **Historical Data**: Read-only DuckDB (`data/f1_data.duckdb`) curated views (`v_race_results`, `v_qualifying`, `v_pit_stops`, `v_driver_standings`, `v_constructor_standings`)
 - **Car Telemetry (`2023–present`)**: Direct OpenF1 REST API + bundled seed & runtime disk cache + null-safe channel normalization (supports 2026 null DRS) + NumPy 1m/5m spatial interpolation

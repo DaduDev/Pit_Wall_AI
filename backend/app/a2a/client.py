@@ -175,6 +175,7 @@ class A2AClient:
         """
         client = self._get_http_client()
         discovery_targets = [
+            ("routing_agent", "/a2a/route/.well-known/agent-card.json"),
             ("historical_agent", "/a2a/historical/.well-known/agent-card.json"),
             ("telemetry_agent", "/a2a/telemetry/.well-known/agent-card.json"),
             ("research_agent", "/a2a/research/.well-known/agent-card.json"),
@@ -190,6 +191,48 @@ class A2AClient:
                 logger.warning(f"Could not discover AgentCard at {card_path}: {e}")
 
         return self._agent_cards
+
+    # -----------------------------------------------------------------------
+    # 0. Intent & Routing Agent
+    # -----------------------------------------------------------------------
+
+    async def route_query(
+        self,
+        query: str,
+        *,
+        has_prior_turns: bool = False,
+        session_entities: Optional[Dict[str, Any]] = None,
+        conversation_summary: str = "",
+    ) -> Dict[str, Any]:
+        """Classify user intent & constraints via RoutingAgent (/a2a/route/route)."""
+        client = self._get_http_client()
+        endpoint = "/a2a/route/route"
+        payload = {
+            "query": query,
+            "has_prior_turns": has_prior_turns,
+            "session_entities": session_entities,
+            "conversation_summary": conversation_summary,
+        }
+        t0 = time.perf_counter()
+        try:
+            res = await client.post(endpoint, json=payload)
+            dur = (time.perf_counter() - t0) * 1000
+            if res.status_code == 200:
+                data = res.json()
+                self.record_hop(
+                    agent_name="RoutingAgent",
+                    endpoint=endpoint,
+                    duration_ms=dur,
+                    status="success",
+                )
+                return data
+            err_msg = f"HTTP {res.status_code}: {res.text}"
+            self.record_hop(agent_name="RoutingAgent", endpoint=endpoint, duration_ms=dur, status="error", error=err_msg)
+            return {"route": "fallback", "error": err_msg}
+        except Exception as e:
+            dur = (time.perf_counter() - t0) * 1000
+            self.record_hop(agent_name="RoutingAgent", endpoint=endpoint, duration_ms=dur, status="error", error=str(e))
+            return {"route": "fallback", "error": str(e)}
 
     # -----------------------------------------------------------------------
     # 1. Historical SQL Agent

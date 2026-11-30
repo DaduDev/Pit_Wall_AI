@@ -6,35 +6,40 @@
 
 ## Core Architecture Intent
 
-PitWall AI separates **direct deterministic data paths** from **agent-based gap-filling & visualization**:
+PitWall AI separates **hybrid intent routing**, **direct deterministic data paths**, and **agent-based gap-filling & visualization**:
 
-1. **Direct Data & Telemetry APIs (Fast, No Unnecessary Agent Overhead)**
+1. **Intent & Routing Agent (`RoutingAgent`, `/a2a/route`)**
+   - Understands every prompt using hybrid two-tier classification (instant deterministic rules paired with fast structured LLM classification) plus cache and season constraints:
+     - **Greetings / Conversation**: Responds naturally as a Race Engineer (`"Hi"`, `"Thanks"`, `"What can you do?"`) with zero DB calls or charts.
+     - **Off-Topic Scope Guardrail**: Politely declines non-F1 topics and directs the user to general web chatbots.
+     - **Data & Gap Redirection**: Selects standalone cache hits, DuckDB (`1950–2024`), OpenF1 (`2023+`), or `RetrievalAgent -> VerificationAgent` automatically.
+2. **Direct Data & Telemetry APIs (Fast, No Unnecessary Agent Overhead)**
    - **Historical Race Data (`1950–2024`)**: Direct read-only **DuckDB** (`data/f1_data.duckdb`) queries via curated SQL views (`v_race_results`, `v_qualifying`, `v_pit_stops`, `v_driver_standings`, `v_constructor_standings`), using lightweight NL-to-SQL for free-form questions.
    - **Live/Modern Car Telemetry (`2023–present`)**: Direct **OpenF1 REST API** + deterministic Python/NumPy math (`1m` corner slicing, `5m` full-lap overlays, tyre stint degradation, dynamic MultiViewer GPS projection, null-safe 2026 channels) via REST & orchestrator direct calls.
-2. **Gap-Filling Agents (Only When Data Is Missing from DuckDB or OpenF1)**
+3. **Gap-Filling Agents (Only When Data Is Missing from DuckDB or OpenF1)**
    - **Data Retrieval Agent (`RetrievalAgent` / `ResearchAgent`)**: Triggered for pre-2023 telemetry requests (e.g., 2015 or 2017 telemetry comparisons), missing/locked OpenF1 sessions, or post-2024/off-dataset topics—gathering verified facts from Web Search Grounding, cached intelligence, DuckDB qualifying/lap speed records, and FastF1 (`2018–2022` when cached).
    - **LLM Verification Agent (`VerificationAgent`)**: Uses the LLM to cross-check retrieved claims against sources, filter out unverified numbers, assign verification confidence, and structure comparative metrics for plotting.
-3. **Universal Visualization Agent (`PresentationAgent`) — All Use Cases**
-   - Every response (Direct DuckDB, Direct OpenF1 `2023+`, or Retrieval+Verification) passes through the Visualization Agent.
+4. **Universal Visualization Agent (`PresentationAgent`) — All Data Responses**
+   - Every F1 data response (Direct DuckDB, Direct OpenF1 `2023+`, or Retrieval+Verification) passes through the Visualization Agent.
    - Honors explicit user format requests (`bar`, `line`, `scatter`, `pie`, `table`, `kpi`, `radar`) dynamically on `#0B0F17`, or renders PitWall's standard HUD visual (5-panel corner telemetry + mini-map, 4-panel full-lap overlay, tyre degradation subplots, KPI card, classification table, or verified comparison chart + web card).
 
 ```mermaid
 flowchart LR
-    User["User Query (React HUD)"] -->|"POST /api/chat/stream (Supabase JWT)"| Router["FastAPI Chat Router"]
-    Router --> Direct{"Covered by DuckDB (1950-2024)\nor OpenF1 (2023+)?"}
-
-    Direct -->|"Yes: 2023+ Telemetry"| DirectOF1["Direct OpenF1 API + NumPy"]
-    Direct -->|"Yes: 1950-2024 SQL"| DirectDB["Direct DuckDB SQL API"]
-
-    Direct -->|"No (e.g. pre-2023 telemetry,\nmissing session, post-2024)"| Ret["Agent 1: Retrieval Agent\n(Web Grounding / FastF1 / Context)"]
-    Ret --> Ver["Agent 2: Verification Agent\n(LLM Source Fact-Check & Structuring)"]
+    User["User Query (React HUD)"] -->|"POST /api/chat/stream (Supabase JWT)"| RouteAgent["Routing Agent\n(Hybrid Rules + LLM + Constraints)"]
+    RouteAgent -->|"Greeting / Non-F1"| ChatReply["Conversational Reply / Scope Notice\n(Text Only — No Chart or DB)"]
+    RouteAgent -->|"Cache Hit"| CacheOut["QueryResponseCache"]
+    RouteAgent -->|"2023+ Telemetry"| DirectOF1["Direct OpenF1 API + NumPy"]
+    RouteAgent -->|"1950-2024 SQL"| DirectDB["Direct DuckDB SQL API"]
+    RouteAgent -->|"Pre-2023 Telemetry / Gap / Rules"| Ret["Retrieval Agent\n(Web Grounding / FastF1 / Context)"]
+    Ret --> Ver["Verification Agent\n(LLM Source Fact-Check & Structuring)"]
 
     DirectOF1 --> Store["ArtifactStore"]
     DirectDB --> Store
     Ver --> Store
 
-    Store --> Viz["Agent 3: Visualization Agent\n(User-Requested Format OR Standard HUD)"]
+    Store --> Viz["Visualization Agent\n(User-Requested Format OR Standard HUD)"]
     Viz --> HUD["Visual Chart/Card + Race Engineer Answer"]
+    CacheOut --> HUD
 ```
 
 ---
