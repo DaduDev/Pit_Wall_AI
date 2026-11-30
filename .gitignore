@@ -39,6 +39,9 @@ data/fastf1_cache/
 data/f1_data.duckdb*
 *.duckdb
 *.duckdb.wal
+data/artifacts/
+data/openf1_cache/
+data/research_cache/
 
 # Node / Frontend
 node_modules/
