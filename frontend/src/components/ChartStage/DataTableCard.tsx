@@ -1,4 +1,4 @@
-import { Table2, Database } from 'lucide-react';
+import { Table2, CheckCircle2 } from 'lucide-react';
 import { DataTableData } from '../../types';
 
 interface DataTableCardProps {
@@ -24,10 +24,10 @@ export function DataTableCard({ title, table }: DataTableCardProps) {
           </div>
           <div>
             <span className="text-[10px] font-mono uppercase tracking-widest text-[#38BDF8] block">
-              OFFICIAL HISTORICAL DATA • CLASSIFICATION TABLE
+              OFFICIAL F1 CLASSIFICATION
             </span>
             <h2 className="text-base font-bold text-white tracking-wide">
-              {title || table.subtitle || 'Historical Records'}
+              {title || table.subtitle || 'Race Classification'}
             </h2>
             {table.subtitle && (
               <p className="text-[11px] font-mono text-[#94A3B8]">{table.subtitle}</p>
@@ -36,8 +36,8 @@ export function DataTableCard({ title, table }: DataTableCardProps) {
         </div>
 
         <div className="flex items-center space-x-1.5 rounded-full border border-[#38BDF8]/30 bg-[#0B0F17] px-3 py-1 text-[11px] font-mono text-[#38BDF8] self-start sm:self-auto">
-          <Database className="h-3 w-3" />
-          <span>{rows.length} rows</span>
+          <CheckCircle2 className="h-3 w-3" />
+          <span>{rows.length} entries</span>
         </div>
       </div>
 

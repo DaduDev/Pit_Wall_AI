@@ -58,8 +58,8 @@ export function WelcomeHero({ onSelect, disabled }: WelcomeHeroProps) {
           What are we analyzing on track today?
         </h1>
         <p className="mt-2.5 max-w-xl text-sm text-[#94A3B8] leading-relaxed">
-          Deterministic Formula 1 analytics spanning 1950–2024+ DuckDB records, 2023+ OpenF1 car
-          telemetry, tyre stint degradation, and grounded web intelligence.
+          Your AI Formula 1 Race Engineer. Ask about race winners, championship standings,
+          corner telemetry, lap overlays, and tyre strategy from 1950 to the present.
         </p>
       </div>
 

@@ -45,44 +45,25 @@ export function WebIntelligenceCard({ card }: WebIntelligenceCardProps) {
           </div>
           <div>
             <span className="text-[10px] font-mono uppercase tracking-widest text-cyan-400 block">
-              RESEARCH AGENT • WEB INTELLIGENCE
+              PITWALL RACE BRIEF
             </span>
             <h2 className="text-lg font-bold text-white tracking-wide">
-              {card.title || 'Web Intelligence & Grounded Sources'}
+              {card.title || 'PitWall Race Brief'}
             </h2>
           </div>
         </div>
 
-        {/* Provider Grounding / Fallback Badge */}
+        {/* Clean End-User Verification Badge (no internal model/provider names) */}
         <div className="flex items-center space-x-2">
-          {card.provider === 'cache' || (isGrounded && card.provider === 'cache') ? (
-            <div className="flex items-center space-x-1.5 rounded-full border border-cyan-500/30 bg-cyan-950/40 px-3 py-1 text-xs font-mono text-cyan-400">
-              <Sparkles className="h-3 w-3 text-cyan-400" />
-              <span>Cached Search Grounding</span>
-            </div>
-          ) : isGrounded ? (
+          {isGrounded || card.provider === 'cache' ? (
             <div className="flex items-center space-x-1.5 rounded-full border border-emerald-500/30 bg-emerald-950/40 px-3 py-1 text-xs font-mono text-emerald-400">
-              <span className="relative flex h-2 w-2">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
-              </span>
               <Sparkles className="h-3 w-3 text-emerald-400" />
-              <span>Google Search Grounding</span>
-            </div>
-          ) : card.provider === 'groq_fallback' ? (
-            <div className="flex items-center space-x-1.5 rounded-full border border-sky-500/30 bg-sky-950/40 px-3 py-1 text-xs font-mono text-sky-300">
-              <ShieldCheck className="h-3 w-3 text-sky-400" />
-              <span>Groq Cloud Fallback — No Live Search</span>
-            </div>
-          ) : card.provider === 'openrouter_fallback' ? (
-            <div className="flex items-center space-x-1.5 rounded-full border border-indigo-500/30 bg-indigo-950/40 px-3 py-1 text-xs font-mono text-indigo-300">
-              <ShieldCheck className="h-3 w-3 text-indigo-400" />
-              <span>OpenRouter Free Fallback — No Live Search</span>
+              <span>Verified F1 Sources</span>
             </div>
           ) : (
-            <div className="flex items-center space-x-1.5 rounded-full border border-amber-500/30 bg-amber-950/40 px-3 py-1 text-xs font-mono text-amber-400">
-              <ShieldCheck className="h-3 w-3" />
-              <span>Local Ollama Fallback — Offline Model</span>
+            <div className="flex items-center space-x-1.5 rounded-full border border-sky-500/30 bg-sky-950/40 px-3 py-1 text-xs font-mono text-sky-300">
+              <ShieldCheck className="h-3 w-3 text-sky-400" />
+              <span>Archive & Timing Summary</span>
             </div>
           )}
         </div>
@@ -97,7 +78,7 @@ export function WebIntelligenceCard({ card }: WebIntelligenceCardProps) {
       {bullets.length > 0 && (
         <div className="space-y-2">
           <h3 className="font-mono text-xs uppercase tracking-wider text-[#94A3B8]">
-            Key Takeaways & Regulatory Facts:
+            Key Highlights
           </h3>
           <ul className="grid grid-cols-1 gap-2 list-none pl-0 m-0">
             {bullets.map((bullet, idx) => (
@@ -118,10 +99,10 @@ export function WebIntelligenceCard({ card }: WebIntelligenceCardProps) {
         <div className="space-y-2 pt-2 border-t border-[#1E293B]">
           <div className="flex items-center justify-between">
             <h3 className="font-mono text-xs uppercase tracking-wider text-[#94A3B8]">
-              Verified Source Citations ({sources.length}):
+              Sources ({sources.length})
             </h3>
             <span className="text-[10px] font-mono text-[#64748B]">
-              VERIFIED EXTERNAL LINKS
+              EXTERNAL REFERENCES
             </span>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">

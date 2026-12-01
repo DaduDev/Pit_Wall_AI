@@ -1,4 +1,4 @@
-import { Flag, CloudSun, Compass, Database } from 'lucide-react';
+import { Flag, CloudSun, Compass, Trophy } from 'lucide-react';
 import { PlotlySpec, StandardizedDriverMeta } from '../../types';
 
 interface MetadataBarProps {
@@ -17,8 +17,11 @@ export function MetadataBar({ chart, minimap }: MetadataBarProps) {
   const gpName = meta.grand_prix || meta.event_name;
   const sessionName = meta.session_name || meta.session_type;
 
-  // 2. Mode / Concept Label
-  let modeLabel = meta.mode_label;
+  // 2. Mode / Concept Label (scrub internal DB/API labels for clean UX)
+  let modeLabel = (meta.mode_label || '')
+    .replace(/\s*•\s*(?:DuckDB|OpenF1|FastF1)/gi, '')
+    .replace(/\bVerified F1 Intelligence\b/gi, 'PitWall Analysis')
+    .trim();
   if (!modeLabel) {
     if (chart.chart_type === 'tyre_degradation') {
       modeLabel = 'Tyre Stint Degradation & Strategy';
@@ -28,7 +31,7 @@ export function MetadataBar({ chart, minimap }: MetadataBarProps) {
       const corner = meta.corner_nickname || (meta.turn_number ? `Turn ${meta.turn_number}` : 'Corner Comparison');
       modeLabel = corner;
     } else if (isHistorical) {
-      modeLabel = 'Historical Analytics • DuckDB';
+      modeLabel = 'Historical Race Analytics';
     }
   }
 
@@ -70,7 +73,7 @@ export function MetadataBar({ chart, minimap }: MetadataBarProps) {
       {modeLabel && (
         <div className="flex items-center space-x-1.5 text-[#94A3B8]">
           {isHistorical ? (
-            <Database className="h-3.5 w-3.5 text-[#38BDF8]" />
+            <Trophy className="h-3.5 w-3.5 text-[#38BDF8]" />
           ) : (
             <Compass className="h-3.5 w-3.5 text-[#38BDF8]" />
           )}
@@ -105,7 +108,7 @@ export function MetadataBar({ chart, minimap }: MetadataBarProps) {
       ) : isHistorical ? (
         <div className="flex items-center space-x-1 rounded bg-[#0B0F17] px-2.5 py-0.5 border border-[#38BDF8]/30 text-[10px] text-[#38BDF8]">
           <span className="h-1.5 w-1.5 rounded-full bg-[#38BDF8]"></span>
-          <span className="font-semibold tracking-wider">HISTORICAL SQL • DUCKDB</span>
+          <span className="font-semibold tracking-wider">OFFICIAL F1 RECORDS</span>
         </div>
       ) : null}
 

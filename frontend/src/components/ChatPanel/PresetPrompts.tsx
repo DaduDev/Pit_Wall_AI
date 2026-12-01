@@ -59,7 +59,7 @@ export function PresetPrompts({ onSelect, onClose, disabled }: PresetPromptsProp
         <div className="flex items-center space-x-2">
           <Zap className="h-3.5 w-3.5 text-[#E10600]" />
           <span className="font-mono text-xs font-semibold uppercase tracking-wider text-white">
-            Quick Engineering Prompts
+            Suggested Questions
           </span>
         </div>
         {onClose && (

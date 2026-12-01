@@ -364,7 +364,7 @@ def _attach_historical_metadata(
         "year": extracted_year,
         "grand_prix": gp_name,
         "session_name": "Official Classification" if any("position" in c.lower() for c in columns) else "Historical Records",
-        "mode_label": "Historical Analytics • DuckDB",
+        "mode_label": "Historical Race Analytics",
         "drivers": [],
         "track_status": None,
     }

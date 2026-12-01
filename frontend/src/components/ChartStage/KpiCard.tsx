@@ -1,4 +1,4 @@
-import { Trophy, Database, CheckCircle2 } from 'lucide-react';
+import { Trophy, CheckCircle2 } from 'lucide-react';
 import { KpiCardData } from '../../types';
 
 interface KpiCardProps {
@@ -23,7 +23,7 @@ export function KpiCard({ title, card }: KpiCardProps) {
           </div>
           <div>
             <span className="text-[10px] font-mono uppercase tracking-widest text-[#38BDF8] block">
-              OFFICIAL TIMING • RESULT KPI CARD
+              OFFICIAL F1 TIMING • RACE SUMMARY
             </span>
             <h2 className="text-lg font-bold text-white tracking-wide">
               {title || card.subtitle || 'Race Result Summary'}
@@ -35,8 +35,8 @@ export function KpiCard({ title, card }: KpiCardProps) {
         </div>
 
         <div className="flex items-center space-x-1.5 rounded-full border border-emerald-500/30 bg-emerald-950/40 px-3 py-1 text-xs font-mono text-emerald-400 self-start sm:self-auto">
-          <Database className="h-3 w-3" />
-          <span>DuckDB Verified</span>
+          <CheckCircle2 className="h-3 w-3" />
+          <span>Verified F1 Record</span>
         </div>
       </div>
 
@@ -74,7 +74,7 @@ export function KpiCard({ title, card }: KpiCardProps) {
       {/* Footer note */}
       <div className="flex items-center space-x-2 border-t border-[#1E293B] pt-3 text-[11px] font-mono text-[#64748B]">
         <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-        <span>Deterministic single-record lookup verified from official race records.</span>
+        <span>Verified from official Formula 1 timing and classification records.</span>
       </div>
     </div>
   );

@@ -81,7 +81,7 @@ def _format_kpi_card(
     yr = row.get("year")
     gp = row.get("grand_prix")
     subtitle_parts = [str(p).strip() for p in (yr, gp) if p is not None and str(p).strip()]
-    subtitle = " ".join(subtitle_parts) if subtitle_parts else "Official DuckDB Historical Result"
+    subtitle = " ".join(subtitle_parts) if subtitle_parts else "Official F1 Result"
 
     metrics: List[Dict[str, str]] = []
     seen_keys: set[str] = set()
@@ -368,7 +368,7 @@ class PresentationAgent:
                         "domain": "historical_sql",
                         "sql": sql,
                         "row_count": len(data_rows),
-                        "mode_label": "Historical Analytics • DuckDB",
+                        "mode_label": "Historical Race Analytics",
                         "drivers": [],
                         "requested_format": requested_format,
                     },
@@ -387,7 +387,7 @@ class PresentationAgent:
                     "year": row0.get("year"),
                     "grand_prix": row0.get("grand_prix"),
                     "session_name": "Official Race Result",
-                    "mode_label": "Historical KPI Card • DuckDB",
+                    "mode_label": "Official Race Summary",
                     "sql": sql,
                     "row_count": 1,
                     "drivers": [],
@@ -420,7 +420,7 @@ class PresentationAgent:
                 "domain": "historical",
                 "sql": sql,
                 "row_count": len(data_rows),
-                "mode_label": "Historical Analytics • DuckDB",
+                "mode_label": "Historical Race Analytics",
                 "drivers": [],
             }
 
@@ -553,7 +553,7 @@ class PresentationAgent:
                 artifact_meta.get("chart_title")
                 or artifact_meta.get("query")
                 or user_query
-                or "Verified F1 Intelligence"
+                or "PitWall Analysis"
             )
             card_title = re.sub(
                 r"\b(?:in|as)\s+(?:a\s+)?(?:horizontal\s+bar|bar|line|scatter|pie|donut|radar|spider|table|kpi)\s*(?:chart|graph|plot|card|format)?\b",
@@ -561,7 +561,7 @@ class PresentationAgent:
                 str(raw_title),
                 flags=re.IGNORECASE,
             )
-            card_title = re.sub(r"\s+", " ", card_title).strip(" ?.,:-") or "Verified F1 Intelligence"
+            card_title = re.sub(r"\s+", " ", card_title).strip(" ?.,:-") or "PitWall Analysis"
             card_payload: Dict[str, Any] = {
                 "title": card_title,
                 "summary": clean_card_summary,
@@ -582,7 +582,7 @@ class PresentationAgent:
             fig_payload: Optional[Dict[str, Any]] = None
             resolved_meta: Dict[str, Any] = {
                 "domain": active_domain,
-                "mode_label": "Verified F1 Intelligence" if active_domain == "verified_research" else "Web Intelligence",
+                "mode_label": "PitWall Analysis" if active_domain == "verified_research" else "Race Brief",
                 "sources_count": len(formatted_sources),
                 "grounded": is_grounded,
                 "provider": provider,

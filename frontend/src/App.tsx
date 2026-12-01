@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { Loader2, LogOut, Plus, Radio } from 'lucide-react';
+import { Loader2, LogOut, Plus } from 'lucide-react';
 import { useAuth } from './hooks/useAuth';
 import { useSSEStream } from './hooks/useSSEStream';
 import { LoginPage } from './components/Auth/LoginPage';
@@ -151,15 +151,9 @@ export default function App() {
           <span className="font-mono text-sm sm:text-base font-bold tracking-wider text-white">
             F1 PITWALL <span className="text-[#E10600]">AI</span>
           </span>
-          <div className="hidden md:flex items-center space-x-4 pl-3 border-l border-[#1E293B] text-[11px] font-mono">
-            <div className="flex items-center space-x-1.5 text-emerald-400">
-              <Radio className="h-3.5 w-3.5 animate-pulse" />
-              <span>DUCKDB</span>
-            </div>
-            <div className="flex items-center space-x-1.5 text-emerald-400">
-              <span className="h-2 w-2 rounded-full bg-emerald-400"></span>
-              <span>FASTF1</span>
-            </div>
+          <div className="hidden md:flex items-center space-x-2 pl-3 border-l border-[#1E293B] text-[11px] font-mono text-[#94A3B8]">
+            <span className="h-2 w-2 rounded-full bg-emerald-400"></span>
+            <span>AI RACE ENGINEER • 1950–PRESENT</span>
           </div>
         </div>
 

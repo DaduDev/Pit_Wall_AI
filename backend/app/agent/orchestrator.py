@@ -1034,9 +1034,9 @@ class RaceEngineerOrchestrator:
         PresentationAgent (/a2a/viz/render), streaming verified Plotly charts + WebIntelligenceCard.
         """
         status_msg = (
-            "Primary telemetry/data unavailable — consulting RetrievalAgent & VerificationAgent..."
+            "Cross-checking archived Formula 1 timing and race records..."
             if (fallback_reason or era_notice)
-            else "Gathering evidence via RetrievalAgent..."
+            else "Searching Formula 1 archives and race reports..."
         )
         yield format_status_event("consulting_research", status_msg)
         res_ret = await self.a2a.retrieve_evidence(
@@ -1053,7 +1053,7 @@ class RaceEngineerOrchestrator:
 
             yield format_status_event(
                 "verifying_findings",
-                "Fact-checking retrieved F1 evidence with VerificationAgent...",
+                "Verifying timings and facts across official records...",
             )
             res_ver = await self.a2a.verify_findings(
                 user_query=user_message,
@@ -1306,8 +1306,8 @@ class RaceEngineerOrchestrator:
     ) -> AsyncGenerator[str, None]:
         """Handle pre-2023 telemetry requests via RetrievalAgent -> VerificationAgent -> VisualizationAgent."""
         era_status = (
-            f"Car sensor telemetry ({domain_label}) is digitally available for 2023–present via the OpenF1 REST API. "
-            f"For the {year} {grand_prix}, consulting archived F1 evidence and official timing records."
+            f"Per-lap car sensor telemetry ({domain_label}) is digitally recorded for 2023–present. "
+            f"Checking archived Formula 1 reports and official timing records for {year} {grand_prix}..."
         )
         yield format_status_event("era_boundary", era_status)
         fb_state: Dict[str, bool] = {"handled": False}
@@ -1483,7 +1483,7 @@ class RaceEngineerOrchestrator:
 
                 yield format_status_event(
                     "loading_strategy",
-                    f"Fetching tyre stint analysis for {stint_intent['grand_prix']} {stint_intent['year']} via OpenF1 telemetry...",
+                    f"Loading tyre stint and race pace data for {stint_intent['grand_prix']} {stint_intent['year']}...",
                 )
 
                 stint_res = await self.a2a.analyze_tyre_stints(
@@ -1621,7 +1621,7 @@ class RaceEngineerOrchestrator:
 
                 yield format_status_event(
                     "loading_telemetry",
-                    f"Fetching full-lap telemetry for {full_lap_intent['driver1']} vs {full_lap_intent['driver2']} via OpenF1...",
+                    f"Loading full-lap telemetry for {full_lap_intent['driver1']} vs {full_lap_intent['driver2']}...",
                 )
 
                 lap_res = await self.a2a.compare_lap(
@@ -1780,7 +1780,7 @@ class RaceEngineerOrchestrator:
                 )
                 yield format_status_event(
                     "loading_telemetry",
-                    f"Fetching corner telemetry ({driver_label}) through {corner_intent['corner']} at {corner_intent['grand_prix']} via OpenF1...",
+                    f"Loading {corner_intent['corner']} telemetry at {corner_intent['grand_prix']} ({driver_label})...",
                 )
 
                 corner_res = await self.a2a.compare_corners(
@@ -1796,7 +1796,7 @@ class RaceEngineerOrchestrator:
                 if corner_res.get("unknown_corner") or (not corner_res.get("success") and "unknown" in str(corner_res.get("error", "")).lower()):
                     yield format_status_event(
                         "healing_corner",
-                        f"Unrecognized corner '{corner_intent['corner']}'. Cross-referencing MultiViewer geometry...",
+                        f"Locating '{corner_intent['corner']}' on the {corner_intent['grand_prix']} track layout...",
                     )
                     heal_res = await self.a2a.resolve_and_learn_corner(
                         circuit=corner_intent["grand_prix"],
@@ -1965,7 +1965,7 @@ class RaceEngineerOrchestrator:
                     session.add_assistant_message(clarify_msg)
                     return
 
-            yield format_status_event("querying_sql", "Delegating historical query to HistoricalSQLAgent...")
+            yield format_status_event("querying_sql", "Looking up official Formula 1 race records...")
 
             hist_res = await self.a2a.query_historical(
                 question=user_message if not sql_to_run else None,
