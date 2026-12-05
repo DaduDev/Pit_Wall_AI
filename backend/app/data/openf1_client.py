@@ -508,6 +508,16 @@ class OpenF1Client:
         data = self.get("pit", params)
         return data if isinstance(data, list) else []
 
+    def get_session_result(self, session_key: int) -> List[Dict[str, Any]]:
+        """Fetches official session classification (2023–present) from OpenF1."""
+        data = self.get("session_result", {"session_key": session_key})
+        return data if isinstance(data, list) else []
+
+    def get_championship_drivers(self, session_key: int) -> List[Dict[str, Any]]:
+        """Fetches World Drivers' Championship standings snapshot after a race session."""
+        data = self.get("championship_drivers", {"session_key": session_key})
+        return data if isinstance(data, list) else []
+
     # -------------------------------------------------------------
     # High-Level Telemetry Resolution & Processing
     # -------------------------------------------------------------
@@ -832,6 +842,284 @@ class OpenF1Client:
         clean_df = merged[cols].drop_duplicates(subset=["Distance"]).sort_values("Distance").reset_index(drop=True)
 
         return {"telemetry": clean_df, "metadata": metadata}
+
+    @staticmethod
+    def _format_duration_or_gap(val: Any, is_gap: bool = False) -> str:
+        """Format OpenF1 duration/gap seconds into human timing strings."""
+        if val is None or val == "":
+            return ""
+        if isinstance(val, str):
+            return val
+        try:
+            sec = float(val)
+        except (TypeError, ValueError):
+            return str(val)
+        if sec == 0 and is_gap:
+            return "Leader"
+        if is_gap:
+            return f"+{sec:.3f}s"
+        hours = int(sec // 3600)
+        rem = sec - hours * 3600
+        mins = int(rem // 60)
+        secs = rem - mins * 60
+        if hours > 0:
+            return f"{hours}:{mins:02d}:{secs:06.3f}"
+        if mins > 0:
+            return f"{mins}:{secs:06.3f}"
+        return f"{secs:.3f}s"
+
+    def fetch_session_classification(
+        self,
+        year: int,
+        grand_prix: Optional[str] = None,
+        session_type: str = "Race",
+        drivers: Optional[List[str]] = None,
+        standings_only: bool = False,
+        max_season_races: int = 8,
+    ) -> Dict[str, Any]:
+        """
+        Retrieve verified 2023–present race/qualifying classification or championship standings
+        directly from OpenF1 REST endpoints (/sessions, /session_result, /drivers, /championship_drivers).
+        """
+        from datetime import timezone
+
+        now_utc = datetime.now(timezone.utc)
+        norm_drivers = [str(d).strip().upper() for d in (drivers or []) if d and not str(d).startswith("AUTO")]
+
+        def _is_completed(sess: Dict[str, Any]) -> bool:
+            if sess.get("is_cancelled"):
+                return False
+            raw_dt = sess.get("date_end") or sess.get("date_start")
+            if not raw_dt:
+                return False
+            try:
+                dt = datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt <= now_utc
+            except Exception:
+                return False
+
+        # Case 1: Specific Grand Prix session classification (e.g., "Who won in Qatar 2026")
+        if grand_prix and not standings_only:
+            session = self.resolve_session(year=year, grand_prix=grand_prix, session_type=session_type)
+            if not session or not _is_completed(session):
+                return {"success": False, "rows": [], "summary": "", "sources": []}
+
+            session_key = int(session["session_key"])
+            raw_results = self.get_session_result(session_key)
+            raw_drivers = self.get_drivers(session_key)
+            if not raw_results:
+                return {"success": False, "rows": [], "summary": "", "sources": []}
+
+            drv_map: Dict[int, Dict[str, Any]] = {}
+            for d in raw_drivers:
+                if d.get("driver_number") is not None:
+                    drv_map[int(d["driver_number"])] = d
+
+            gp_label = f"{session.get('country_name') or grand_prix} Grand Prix"
+            s_name = session.get("session_name") or session_type
+            s_date = str(session.get("date_start") or "")[:10]
+
+            rows: List[Dict[str, Any]] = []
+            for r in sorted(raw_results, key=lambda x: (x.get("position") is None, x.get("position") or 999)):
+                num = r.get("driver_number")
+                d_info = drv_map.get(int(num), {}) if num is not None else {}
+                acr = (d_info.get("name_acronym") or str(num or "")).upper()
+                full_name = d_info.get("full_name") or (
+                    f"{d_info.get('first_name', '')} {d_info.get('last_name', '')}".strip()
+                ) or acr
+                # Normalize OpenF1 "Lando NORRIS" -> "Lando Norris" while keeping non-empty name
+                if d_info.get("first_name") and d_info.get("last_name"):
+                    full_name = f"{d_info['first_name']} {d_info['last_name']}".strip()
+                pos = r.get("position")
+                status = "DSQ" if r.get("dsq") else ("DNS" if r.get("dns") else ("DNF" if r.get("dnf") else "Finished"))
+                gap_str = self._format_duration_or_gap(r.get("gap_to_leader"), is_gap=True)
+                dur_raw = r.get("duration")
+                if isinstance(dur_raw, list):
+                    best_q = [x for x in dur_raw if x]
+                    dur_val = self._format_duration_or_gap(best_q[-1], is_gap=False) if best_q else ""
+                else:
+                    dur_val = self._format_duration_or_gap(dur_raw, is_gap=False)
+                finish_disp = dur_val if (pos == 1 and dur_val) else (gap_str or dur_val or status)
+
+                rows.append(
+                    {
+                        "year": year,
+                        "grand_prix": gp_label,
+                        "circuit": session.get("circuit_short_name") or grand_prix,
+                        "session_type": s_name,
+                        "date": s_date,
+                        "position": pos,
+                        "driver_name": full_name,
+                        "driver_code": acr,
+                        "constructor": d_info.get("team_name") or "Unknown",
+                        "points": r.get("points") if r.get("points") is not None else 0,
+                        "laps": r.get("number_of_laps"),
+                        "finish_time": finish_disp,
+                        "status": status,
+                        "session_key": session_key,
+                    }
+                )
+
+            if norm_drivers:
+                filtered = [row for row in rows if row.get("driver_code") in norm_drivers]
+                # Keep requested drivers plus race winner (P1) when comparing
+                if filtered:
+                    p1 = rows[0] if rows else None
+                    combined = list(filtered)
+                    if p1 and p1 not in combined:
+                        combined.insert(0, p1)
+                    rows_out = combined[:10]
+                else:
+                    rows_out = rows[:10]
+            else:
+                rows_out = rows[:10]
+
+            winner = rows[0] if rows else {}
+            p2 = rows[1] if len(rows) > 1 else {}
+            p3 = rows[2] if len(rows) > 2 else {}
+            summary = (
+                f"At the {year} {gp_label} ({s_name}, {s_date}), "
+                f"{winner.get('driver_name')} ({winner.get('constructor')}) took P1"
+                + (f" in {winner.get('finish_time')}" if winner.get("finish_time") else "")
+                + (f", followed by {p2.get('driver_name')} ({p2.get('finish_time')})" if p2 else "")
+                + (f" and {p3.get('driver_name')} ({p3.get('finish_time')})" if p3 else "")
+                + "."
+            )
+            return {
+                "success": bool(rows_out),
+                "rows": rows_out,
+                "summary": summary,
+                "session_key": session_key,
+                "sources": [
+                    {
+                        "title": f"OpenF1 Official Classification — {year} {gp_label} ({s_name})",
+                        "url": f"https://api.openf1.org/v1/session_result?session_key={session_key}",
+                    }
+                ],
+            }
+
+        # Case 2: Season standings or driver season performance (2023–present)
+        race_sessions = [
+            s
+            for s in (self.get_sessions(year=year, session_type="Race") or [])
+            if (s.get("session_name") or "").lower() == "race" and _is_completed(s)
+        ]
+        race_sessions.sort(key=lambda s: str(s.get("date_start") or ""))
+        if not race_sessions:
+            return {"success": False, "rows": [], "summary": "", "sources": []}
+
+        latest_race = race_sessions[-1]
+        latest_sk = int(latest_race["session_key"])
+        latest_drivers = self.get_drivers(latest_sk)
+        drv_map = {int(d["driver_number"]): d for d in latest_drivers if d.get("driver_number") is not None}
+
+        if standings_only or not norm_drivers:
+            champ_rows = self.get_championship_drivers(latest_sk)
+            if champ_rows:
+                out_rows: List[Dict[str, Any]] = []
+                for c in sorted(champ_rows, key=lambda x: (x.get("position_current") is None, x.get("position_current") or 999)):
+                    num = c.get("driver_number")
+                    d_info = drv_map.get(int(num), {}) if num is not None else {}
+                    full_name = (
+                        f"{d_info.get('first_name', '')} {d_info.get('last_name', '')}".strip()
+                        or d_info.get('full_name')
+                        or str(num)
+                    )
+                    out_rows.append(
+                        {
+                            "year": year,
+                            "grand_prix": f"Through {latest_race.get('country_name', '')}",
+                            "position": c.get("position_current"),
+                            "driver_name": full_name,
+                            "driver_code": (d_info.get("name_acronym") or "").upper(),
+                            "constructor": d_info.get("team_name") or "Unknown",
+                            "points": c.get("points_current"),
+                        }
+                    )
+                leader = out_rows[0] if out_rows else {}
+                return {
+                    "success": bool(out_rows),
+                    "rows": out_rows[:15],
+                    "summary": (
+                        f"In the {year} Drivers' Championship (through {latest_race.get('country_name')}), "
+                        f"{leader.get('driver_name')} ({leader.get('constructor')}) leads with {leader.get('points')} points."
+                    ),
+                    "session_key": latest_sk,
+                    "sources": [
+                        {
+                            "title": f"OpenF1 {year} Championship Standings",
+                            "url": f"https://api.openf1.org/v1/championship_drivers?session_key={latest_sk}",
+                        }
+                    ],
+                }
+
+        # Driver season performance across recent completed races
+        target_code = norm_drivers[0] if norm_drivers else ""
+        season_rows: List[Dict[str, Any]] = []
+        recent_races = list(reversed(race_sessions[-max_season_races:]))
+        for sess in recent_races:
+            sk = int(sess["session_key"])
+            s_drivers = self.get_drivers(sk)
+            s_res = self.get_session_result(sk)
+            s_map = {int(d["driver_number"]): d for d in s_drivers if d.get("driver_number") is not None}
+            for r in s_res:
+                num = r.get("driver_number")
+                d_info = s_map.get(int(num), {}) if num is not None else {}
+                acr = (d_info.get("name_acronym") or "").upper()
+                if acr != target_code:
+                    continue
+                full_name = (
+                    f"{d_info.get('first_name', '')} {d_info.get('last_name', '')}".strip()
+                    or d_info.get("full_name")
+                    or acr
+                )
+                gp_label = f"{sess.get('country_name') or sess.get('circuit_short_name')} Grand Prix"
+                season_rows.append(
+                    {
+                        "year": year,
+                        "grand_prix": gp_label,
+                        "date": str(sess.get("date_start") or "")[:10],
+                        "position": r.get("position"),
+                        "driver_name": full_name,
+                        "driver_code": acr,
+                        "constructor": d_info.get("team_name") or "Unknown",
+                        "points": r.get("points") if r.get("points") is not None else 0,
+                        "status": "DSQ" if r.get("dsq") else ("DNS" if r.get("dns") else ("DNF" if r.get("dnf") else "Finished")),
+                    }
+                )
+                break
+
+        if not season_rows:
+            return {"success": False, "rows": [], "summary": "", "sources": []}
+
+        # Include championship position summary if available
+        champ_note = ""
+        for c in (self.get_championship_drivers(latest_sk) or []):
+            num = c.get("driver_number")
+            d_info = drv_map.get(int(num), {}) if num is not None else {}
+            if (d_info.get("name_acronym") or "").upper() == target_code:
+                champ_note = f" Championship standing: P{c.get('position_current')} with {c.get('points_current')} points."
+                break
+
+        drv_disp = season_rows[0].get("driver_name") or target_code
+        summary = (
+            f"{drv_disp} ({season_rows[0].get('constructor')}) recent {year} Grand Prix results "
+            f"across {len(season_rows)} completed rounds.{champ_note}"
+        )
+        return {
+            "success": True,
+            "rows": season_rows,
+            "summary": summary,
+            "session_key": latest_sk,
+            "sources": [
+                {
+                    "title": f"OpenF1 {year} Race Classifications — {drv_disp}",
+                    "url": f"https://api.openf1.org/v1/session_result?session_key={latest_sk}",
+                }
+            ],
+        }
 
 
 # Global singleton instance

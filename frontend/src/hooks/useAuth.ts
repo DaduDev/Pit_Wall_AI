@@ -31,6 +31,9 @@ function formatSupabaseAuthError(rawMessage: string): string {
   if (lower.includes('password should be at least')) {
     return 'Password must be at least 6 characters long.';
   }
+  if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
+    return 'Unable to reach the authentication server. Check your internet connection and Supabase configuration (VITE_SUPABASE_URL).';
+  }
   return msg || 'Authentication failed. Please try again.';
 }
 

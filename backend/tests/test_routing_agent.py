@@ -193,3 +193,150 @@ def test_routing_agent_selects_cache_direct_and_gap_routes():
     assert d_cache.route == "cache"
     assert d_cache.classifier_tier == "cache"
     get_query_cache().clear()
+
+
+def test_multiturn_historical_followup_and_conversational_reply(client, auth_header, monkeypatch):
+    """
+    Verify real multi-turn conversation continuity:
+    Turn 1: 'Hamilton's performance for 2023' -> DuckDB query + saves entities & last_query.
+    Turn 2: 'Then what about 2021' -> inherits Hamilton context, queries 2021 DuckDB (NOT clarify).
+    Turn 3: 'Explain that concisely' -> routes to conversational_followup with session context.
+    """
+    from backend.app.llm.failover_client import LLMResult
+
+    monkeypatch.setattr(
+        "backend.app.data.historical_service.generate_with_failover",
+        lambda *a, **k: LLMResult(text="", provider="gemini"),
+    )
+
+    async def fake_stream(prompt, **kwargs):
+        if "Conversation History:" in prompt:
+            yield "Copy that, comparing against the earlier turn: "
+        yield "Confirmed on timing data."
+
+    monkeypatch.setattr("backend.app.agent.orchestrator.stream_with_failover", fake_stream)
+
+    r1 = client.post(
+        "/api/chat/stream",
+        json={"message": "Hamilton's performance for 2023"},
+        headers=auth_header,
+    )
+    assert r1.status_code == 200
+    ev1 = parse_sse_events(r1.text)
+    session_ev = next(e[1] for e in ev1 if e[0] == "session")
+    sid = session_ev["session_id"]
+    assert any(e[0] == "chart" for e in ev1)
+
+    r2 = client.post(
+        "/api/chat/stream",
+        json={"message": "Then what about 2021", "session_id": sid},
+        headers=auth_header,
+    )
+    assert r2.status_code == 200
+    ev2 = parse_sse_events(r2.text)
+    trace2 = next(e[1] for e in ev2 if e[0] == "trace")
+    assert trace2["data_domain"] == "historical"
+    assert "2021" in (trace2.get("query") or "")
+    assert "HAM" in (trace2.get("query") or "") or "hamilton" in (trace2.get("query") or "").lower()
+    assert any(e[0] == "chart" for e in ev2)
+    text2 = "".join(e[1].get("delta", "") for e in ev2 if e[0] == "text")
+    assert "specify" not in text2.lower()
+    assert "comparing against the earlier turn" in text2.lower()
+
+    r3 = client.post(
+        "/api/chat/stream",
+        json={"message": "Explain that concisely", "session_id": sid},
+        headers=auth_header,
+    )
+    assert r3.status_code == 200
+    ev3 = parse_sse_events(r3.text)
+    assert "chart" not in [e[0] for e in ev3]
+    trace3 = next(e[1] for e in ev3 if e[0] == "trace")
+    assert trace3["data_domain"] == "conversation"
+    text3 = "".join(e[1].get("delta", "") for e in ev3 if e[0] == "text")
+    assert "specify" not in text3.lower()
+    assert len(text3.strip()) > 10
+
+
+def test_openf1_2026_race_winner_and_no_future_hallucination(client, auth_header, tmp_path, monkeypatch):
+    """
+    Verify 2025/2026 race winner queries (e.g. 'Who won in Qatar 2026') pull real OpenF1
+    classification rows even when LLM web search hits 429, and offline fallbacks never claim
+    a past 2025/2026 race 'hasn't happened yet'.
+    """
+    from backend.app.a2a.agents.research_agent import ResearchAgent
+    from backend.app.data.openf1_client import OpenF1Client
+
+    fake_of1 = OpenF1Client(cache_dir=tmp_path / "of1")
+    monkeypatch.setattr(
+        fake_of1,
+        "get_sessions",
+        lambda **k: [
+            {
+                "session_key": 11428,
+                "session_name": "Race",
+                "session_type": "Race",
+                "circuit_short_name": "Lusail",
+                "country_name": "Qatar",
+                "date_start": "2026-11-29T16:00:00+00:00",
+                "date_end": "2026-11-29T18:00:00+00:00",
+                "year": 2026,
+                "is_cancelled": False,
+            }
+        ],
+    )
+    monkeypatch.setattr(
+        fake_of1,
+        "get_session_result",
+        lambda sk: [
+            {"position": 1, "driver_number": 12, "points": 25.0, "number_of_laps": 57, "duration": 5038.209, "gap_to_leader": 0},
+            {"position": 2, "driver_number": 63, "points": 18.0, "number_of_laps": 57, "duration": 5069.685, "gap_to_leader": 31.476},
+        ],
+    )
+    monkeypatch.setattr(
+        fake_of1,
+        "get_drivers",
+        lambda sk: [
+            {"driver_number": 12, "first_name": "Kimi", "last_name": "Antonelli", "name_acronym": "ANT", "team_name": "Mercedes"},
+            {"driver_number": 63, "first_name": "George", "last_name": "Russell", "name_acronym": "RUS", "team_name": "Mercedes"},
+        ],
+    )
+    monkeypatch.setattr("backend.app.data.openf1_client.get_openf1_client", lambda: fake_of1)
+    monkeypatch.setattr(
+        "backend.app.a2a.agents.verification_agent.generate_with_failover",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("429 quota")),
+    )
+
+    async def fake_stream(prompt, fallback_text="", **kwargs):
+        yield fallback_text
+
+    monkeypatch.setattr("backend.app.agent.orchestrator.stream_with_failover", fake_stream)
+
+    r = client.post(
+        "/api/chat/stream",
+        json={"message": "Who won in Qatar 2026"},
+        headers=auth_header,
+    )
+    assert r.status_code == 200
+    events = parse_sse_events(r.text)
+    chart = next(e[1] for e in events if e[0] == "chart")
+    card = chart.get("web_intelligence_card") or {}
+    assert card.get("grounded") is True
+    assert "Kimi Antonelli" in (card.get("summary") or "")
+    text_out = "".join(e[1].get("delta", "") for e in events if e[0] == "text")
+    assert "Kimi Antonelli" in text_out
+    assert "hasn't happened" not in text_out.lower()
+
+    # Also test offline ResearchAgent guardrail when an ungrounded fallback emits a stale cutoff claim
+    ra = ResearchAgent(cache_dir=tmp_path / "rcache")
+    monkeypatch.setattr(
+        "backend.app.a2a.agents.research_agent.generate_with_failover",
+        lambda *a, **k: LLMResult(
+            text="The 2026 Qatar Grand Prix hasn't happened yet so I cannot say who won.",
+            provider="groq_fallback",
+            grounded=False,
+        ),
+    )
+    guarded = ra.research_topic("Who won the 2026 Qatar Grand Prix?")
+    assert "hasn't happened" not in guarded["summary"].lower()
+    assert "rate-limited" in guarded["summary"].lower()

@@ -222,6 +222,7 @@ class RouteDecision(BaseModel):
     route: Literal[
         "greeting",
         "off_topic",
+        "conversational_followup",
         "cache",
         "direct_historical",
         "direct_telemetry",
@@ -410,16 +411,17 @@ class RoutingAgent:
             "Available Routes:\n"
             "- 'greeting': Casual hello, thanks, goodbye, small talk, or asking what PitWall AI can do.\n"
             "- 'off_topic': NOT related to Formula 1 / Grand Prix motorsport (e.g., cooking, coding, general trivia, other sports).\n"
-            "- 'direct_historical': F1 race results, standings, winners, podiums, qualifying, pit stops covered by 1950–2024 database.\n"
+            "- 'conversational_followup': User is replying conversationally to the previous F1 turn (asking why/explain/tell me more/elaborate/summarize/commenting on the prior answer without needing a brand-new database chart).\n"
+            "- 'direct_historical': F1 race results, standings, winners, podiums, qualifying, pit stops covered by 1950–2024 database (including follow-ups changing year/driver/race from prior turn).\n"
             "- 'direct_telemetry': F1 car speed/throttle/brake/corner/lap/tyre stint comparison in 2023–present.\n"
             "- 'agent_gap_pipeline': Pre-2023 F1 telemetry/speed comparisons, 2025/2026+ F1 results, incidents, stewarding, regulations, or F1 concepts.\n"
-            "- 'clarify': Genuine F1 query that is too incomplete/ambiguous to run (missing circuit, year, or drivers).\n\n"
+            "- 'clarify': Genuine F1 query with NO prior conversation context that is too incomplete/ambiguous to run.\n\n"
             f"Prior Session Context: {json.dumps(session_entities or {}, default=str)}\n"
             f"Recent Turn Summary: {conversation_summary or 'None'}\n"
             f"User Message: {query!r}\n\n"
             "Output ONLY valid JSON:\n"
             "{\n"
-            '  "classification": "greeting|off_topic|direct_historical|direct_telemetry|agent_gap_pipeline|clarify",\n'
+            '  "classification": "greeting|off_topic|conversational_followup|direct_historical|direct_telemetry|agent_gap_pipeline|clarify",\n'
             '  "is_f1_related": true,\n'
             '  "year": null,\n'
             '  "grand_prix": null,\n'
@@ -486,6 +488,19 @@ class RoutingAgent:
             circuit_name=circuit_found if has_explicit_circuit else None,
             corner_found=corner_found,
         )
+
+        has_session_context = has_prior_turns or bool(
+            session_entities
+            and any(
+                session_entities.get(k)
+                for k in ("year", "grand_prix", "circuit_key", "drivers", "corner", "last_query", "last_route")
+            )
+        )
+        has_new_entity = any(
+            (explicit_year is not None, bool(explicit_drivers), has_explicit_circuit, corner_found is not None)
+        )
+        last_route = str((session_entities or {}).get("last_route") or "")
+        last_tool = str((session_entities or {}).get("tool") or "")
 
         # 1. Pure greeting / conversational help check BEFORE cache or DB
         if self._is_pure_greeting(raw, has_f1):
@@ -657,7 +672,24 @@ class RoutingAgent:
                 constraints=constraints,
             )
 
-        if has_f1 and (historical_cues or explicit_year is not None or explicit_drivers or has_explicit_circuit):
+        is_followup_cue = bool(
+            re.search(
+                r"\b(?:what\s+about|how\s+about|and\s+(?:in\s+)?(?:\d{4}|[a-z]+)|then\s+|same\s+for|compare\s+with|instead)\b",
+                q_lower,
+            )
+        )
+        defer_to_telemetry_followup = (
+            has_session_context
+            and is_followup_cue
+            and not historical_cues
+            and (last_tool in ("telemetry", "full_lap", "strategy") or last_route == "direct_telemetry")
+        )
+
+        if (
+            has_f1
+            and not defer_to_telemetry_followup
+            and (historical_cues or explicit_year is not None or explicit_drivers or has_explicit_circuit)
+        ):
             if explicit_year and explicit_year > 2024:
                 return RouteDecision(
                     route="agent_gap_pipeline",
@@ -676,19 +708,76 @@ class RoutingAgent:
                 constraints=constraints,
             )
 
-        # Follow-up without explicit keywords when prior session context exists (e.g. "What about Suzuka?")
-        if (has_prior_turns or bool(session_entities)) and session_entities and (circuit_found or explicit_drivers or explicit_year or corner_found):
+        # Follow-up without explicit keywords when prior session context exists
+        # e.g., "Then what about 2021", "What about Suzuka?", "And Verstappen?", "What about 2025?"
+        if has_session_context and (has_new_entity or is_followup_cue or bool(conversation_summary)):
             eff_year = year_found or 2024
             constraints.year = eff_year
-            return RouteDecision(
-                route="direct_telemetry" if eff_year >= 2023 and (corner_found or len(drivers) >= 2) else "direct_historical",
-                telemetry_mode="corner" if (eff_year >= 2023 and (corner_found or len(drivers) >= 2)) else None,
-                classifier_tier="deterministic",
-                is_f1_related=True,
-                confidence=0.88,
-                reason="Multi-turn F1 follow-up inheriting session context.",
-                constraints=constraints,
-            )
+            if last_tool in ("telemetry", "full_lap", "strategy") or last_route == "direct_telemetry" or corner_found:
+                is_telem_follow = bool(corner_found or len(drivers) >= 2 or has_explicit_circuit or explicit_year)
+                if is_telem_follow and (
+                    corner_found
+                    or last_tool in ("telemetry", "full_lap", "strategy")
+                    or last_route == "direct_telemetry"
+                ):
+                    t_mode = (
+                        "strategy"
+                        if last_tool == "strategy"
+                        else ("full_lap" if last_tool == "full_lap" else "corner")
+                    )
+                    if t_mode == "strategy":
+                        t_mode_out = "tyre_stints"
+                    elif t_mode == "full_lap":
+                        t_mode_out = "full_lap"
+                    else:
+                        t_mode_out = "corner"
+                    if t_mode_out == "corner" and not constraints.corner and circuit_key:
+                        last_corner = session_entities.get("corner") if session_entities else None
+                        constraints.corner = get_circuit_corner_engine().resolve_default_corner(
+                            circuit_key, fallback=last_corner, year=eff_year
+                        )
+                    return RouteDecision(
+                        route="agent_gap_pipeline" if eff_year < 2023 else "direct_telemetry",
+                        telemetry_mode=t_mode_out,
+                        classifier_tier="deterministic",
+                        is_f1_related=True,
+                        confidence=0.9,
+                        reason="Multi-turn F1 telemetry follow-up inheriting session context.",
+                        constraints=constraints,
+                    )
+
+            if has_new_entity or requested_format != "auto":
+                if eff_year > 2024:
+                    return RouteDecision(
+                        route="agent_gap_pipeline",
+                        classifier_tier="deterministic",
+                        is_f1_related=True,
+                        confidence=0.9,
+                        reason=f"Multi-turn follow-up for season {eff_year} (>2024) routed to Retrieval -> Verification.",
+                        constraints=constraints,
+                    )
+                return RouteDecision(
+                    route="direct_historical",
+                    classifier_tier="deterministic",
+                    is_f1_related=True,
+                    confidence=0.9,
+                    reason="Multi-turn historical F1 follow-up inheriting session context.",
+                    constraints=constraints,
+                )
+
+            # Conversational follow-up referencing prior response without requesting new DB/telemetry entities
+            if re.search(
+                r"\b(?:explain|elaborate|tell\s+me\s+more|more\s+detail|why|how\s+come|what\s+does\s+that|summarize|summary|go\s+on|continue|meaning|did\s+he|was\s+he|was\s+that|that\s+race|that\s+season|there|good\s+or\s+bad|better|worse|compared\s+to\s+before)\b",
+                q_lower,
+            ):
+                return RouteDecision(
+                    route="conversational_followup",
+                    classifier_tier="deterministic",
+                    is_f1_related=True,
+                    confidence=0.88,
+                    reason="Conversational follow-up referring to prior turn context.",
+                    constraints=constraints,
+                )
 
         # 5. Tier 2: Ambiguous / Nuanced Prompts -> Structured LLM Hybrid Classifier
         llm_res = self._llm_classify_ambiguous(
@@ -705,6 +794,16 @@ class RoutingAgent:
             if cls_choice == "greeting":
                 return RouteDecision(
                     route="greeting",
+                    classifier_tier="llm",
+                    is_f1_related=True,
+                    confidence=0.9,
+                    reason=reason,
+                    conversational_reply=str(custom_reply) if custom_reply else None,
+                    constraints=constraints,
+                )
+            if cls_choice == "conversational_followup":
+                return RouteDecision(
+                    route="conversational_followup",
                     classifier_tier="llm",
                     is_f1_related=True,
                     confidence=0.9,

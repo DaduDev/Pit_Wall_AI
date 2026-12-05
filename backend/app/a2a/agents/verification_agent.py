@@ -164,6 +164,12 @@ class VerificationAgent:
             except (TypeError, ValueError):
                 confidence = 0.85 if (grounded or db_rows) else 0.65
             verified_summary = str(llm_parsed.get("verified_summary") or retrieved_summary).strip()
+            if db_rows and re.search(
+                r"\b(?:hasn['’]?t\s+happened|has\s+not\s+happened|don['’]?t\s+have\s+information|no\s+information)\b",
+                verified_summary,
+                re.IGNORECASE,
+            ):
+                verified_summary = retrieved_summary or verified_summary
             verified_facts = [str(f).strip() for f in (llm_parsed.get("verified_facts") or findings_list) if str(f).strip()]
             raw_title = str(llm_parsed.get("chart_title") or user_query).strip()
             chart_title = _clean_chart_title(raw_title)
@@ -189,13 +195,18 @@ class VerificationAgent:
             caveat = ""
             structured_rows = []
 
-        # Preserve deterministic DuckDB multi-driver comparison rows whenever LLM rows are absent/rejected
+        # Preserve deterministic DuckDB/OpenF1 multi-driver comparison rows whenever LLM rows are absent/rejected
         # or provide fewer entries than official verified race records.
-        if db_rows and (not structured_rows or (not grounded and len(structured_rows) < min(2, len(db_rows)))):
+        if db_rows and (not structured_rows or len(structured_rows) < min(2, len(db_rows))):
             structured_rows = db_rows[:10]
             if year and grand_prix:
                 has_speed = any(r.get("fastest_lap_kph") is not None for r in structured_rows)
-                metric_tag = "Fastest Lap Speed (km/h)" if has_speed else "Race Pace & Classification"
+                has_points = any(r.get("points") is not None for r in structured_rows)
+                metric_tag = (
+                    "Fastest Lap Speed (km/h)"
+                    if has_speed
+                    else ("Official Classification & Points" if has_points else "Race Pace & Classification")
+                )
                 chart_title = f"{year} {grand_prix} — {metric_tag}"
 
         # Check requested drivers against official DuckDB records to avoid silent confusion

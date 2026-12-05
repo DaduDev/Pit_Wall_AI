@@ -24,7 +24,9 @@ class LastQueryEntities(BaseModel):
     drivers: List[str] = Field(default_factory=list)
     corner: Optional[str] = None
     session_type: Optional[str] = "Q"
-    tool: Optional[str] = None  # "telemetry" or "historical_sql"
+    tool: Optional[str] = None  # "telemetry", "historical_sql", "verified_research", etc.
+    last_query: Optional[str] = None
+    last_route: Optional[str] = None
 
 
 class ConversationSession:
@@ -46,6 +48,8 @@ class ConversationSession:
         corner: Optional[str] = None,
         session_type: Optional[str] = None,
         tool: Optional[str] = None,
+        last_query: Optional[str] = None,
+        last_route: Optional[str] = None,
     ) -> None:
         """Updates active conversation entities for multi-turn context retention."""
         if year is not None:
@@ -62,6 +66,10 @@ class ConversationSession:
             self.last_entities.session_type = session_type
         if tool is not None:
             self.last_entities.tool = tool
+        if last_query is not None:
+            self.last_entities.last_query = last_query
+        if last_route is not None:
+            self.last_entities.last_route = last_route
 
     def add_user_message(self, content: str) -> None:
         self.turns.append(TurnMessage(role="user", content=content))
@@ -115,6 +123,18 @@ class ConversationSession:
                 "messages": [{"role": t.role, "content": t.content} for t in self.turns],
                 "last_entities": self.last_entities.model_dump(),
             }
+
+    def format_recent_history(self, max_turns: int = 4, max_chars_per_turn: int = 240) -> str:
+        """Return compact conversational transcript from recent session turns for prompts and routing."""
+        lines: List[str] = []
+        if self.rolling_summary:
+            lines.append(f"Earlier summary: {self.rolling_summary[:300]}")
+        for t in self.turns[-max_turns:]:
+            speaker = "User" if t.role == "user" else "Engineer"
+            snippet = " ".join((t.content or "").split())[:max_chars_per_turn]
+            if snippet:
+                lines.append(f"{speaker}: {snippet}")
+        return "\n".join(lines)
 
 
 class SessionManager:

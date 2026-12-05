@@ -14,6 +14,8 @@ def _sanitize_for_json(obj: Any) -> Any:
     Recursively converts NaN, Infinity, and numpy types to JSON-compliant primitives.
     Guarantees zero invalid NaN/Infinity tokens in SSE data streams.
     """
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
     if isinstance(obj, float):
         if math.isnan(obj) or math.isinf(obj):
             return None

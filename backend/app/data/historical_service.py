@@ -197,7 +197,9 @@ class DirectHistoricalService:
                 clauses.append(f"year = {year_val}")
             if gp_filter:
                 clauses.append(gp_filter)
-            return f"SELECT year, grand_prix, position, points, driver_code, constructor FROM v_race_results WHERE {' AND '.join(clauses)} ORDER BY year DESC, round DESC LIMIT 10"
+            lim = 25 if (year_val and not gp_filter) else 10
+            order_clause = "ORDER BY year DESC, round ASC" if (year_val and not gp_filter) else "ORDER BY year DESC, round DESC"
+            return f"SELECT year, round, grand_prix, position, points, driver_code, driver_name, constructor, finish_time FROM v_race_results WHERE {' AND '.join(clauses)} {order_clause} LIMIT {lim}"
 
         clauses = []
         if year_val:

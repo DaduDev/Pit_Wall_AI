@@ -923,15 +923,73 @@ class RaceEngineerOrchestrator:
         session: ConversationSession,
         provider_state: Optional[Dict[str, str]] = None,
     ) -> AsyncGenerator[str, None]:
-        """Streams LLM commentary chunks via unified Gemini -> local Ollama runtime failover helper."""
+        """Streams LLM commentary chunks via unified failover helper with multi-turn context."""
+        enriched_prompt = prompt
+        if session and getattr(session, "turns", None) and "Conversation History:" not in prompt:
+            history_txt = session.format_recent_history(max_turns=4, max_chars_per_turn=200)
+            if history_txt:
+                enriched_prompt = f"Conversation History:\n{history_txt}\n\n{prompt}"
         async for chunk in stream_with_failover(
-            prompt,
+            enriched_prompt,
             system_instruction=RACE_ENGINEER_SYSTEM_PROMPT,
             model=self.gemini_model,
             fallback_text=fallback_text,
             provider_state=provider_state,
         ):
             yield chunk
+
+    def _resolve_contextual_query(
+        self,
+        user_message: str,
+        session: ConversationSession,
+        route_constraints: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        Expand elliptical multi-turn follow-ups (e.g. 'Then what about 2021') using prior turn topic/entities
+        so DuckDB NL-to-SQL and gap retrieval resolve the complete question cleanly.
+        """
+        raw = (user_message or "").strip()
+        if not raw:
+            return raw
+        last_ent = getattr(session, "last_entities", None)
+        last_query = (getattr(last_ent, "last_query", None) or "").strip() if last_ent else ""
+        if not last_query:
+            # Fallback to the most recent user message stored in turns
+            for t in reversed(getattr(session, "turns", []) or []):
+                if getattr(t, "role", "") == "user" and getattr(t, "content", "").strip():
+                    last_query = t.content.strip()
+                    break
+        if not last_query:
+            return raw
+
+        q_lower = raw.lower()
+        explicit_drivers = self._extract_drivers_in_order(q_lower)
+        m_year = re.search(r"\b(19\d\d|20\d\d)\b", q_lower)
+        explicit_year = m_year.group(1) if m_year else None
+        is_followup = bool(
+            re.search(
+                r"\b(?:what\s+about|how\s+about|then\s+|and\s+(?:in\s+)?(?:\d{4}|[a-z]+)|same\s+for|compare\s+with|instead)\b",
+                q_lower,
+            )
+        ) or (len(raw.split()) <= 6 and not explicit_drivers)
+
+        if not is_followup:
+            return raw
+
+        # If swapping the season year on a prior query (e.g. 'Hamilton performance 2023' -> 'Then what about 2021')
+        if explicit_year and not explicit_drivers and re.search(r"\b(19\d\d|20\d\d)\b", last_query):
+            swapped = re.sub(r"\b(19\d\d|20\d\d)\b", explicit_year, last_query, count=1)
+            if swapped != last_query:
+                return swapped
+
+        # If adding or swapping context from route_constraints / prior entities
+        parts = [f"{last_query} — follow-up: {raw}"]
+        rc = route_constraints or {}
+        if not explicit_drivers:
+            inherited_drivers = rc.get("drivers") or (last_ent.drivers if last_ent else []) or []
+            if inherited_drivers:
+                parts.append(f"(drivers: {', '.join(str(d) for d in inherited_drivers)})")
+        return " ".join(parts)
 
     def _build_historical_chart_kwargs(
         self,
@@ -1027,12 +1085,14 @@ class RaceEngineerOrchestrator:
         drivers: Optional[List[str]] = None,
         era_notice: Optional[str] = None,
         notes_override: Optional[str] = None,
+        effective_query: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         """
         Execute the 3-agent gap-filling pipeline for uncovered seasons/sessions:
         RetrievalAgent (/a2a/research/retrieve) -> VerificationAgent (/a2a/verify/verify) ->
         PresentationAgent (/a2a/viz/render), streaming verified Plotly charts + WebIntelligenceCard.
         """
+        query_for_search = (effective_query or user_message).strip()
         status_msg = (
             "Cross-checking archived Formula 1 timing and race records..."
             if (fallback_reason or era_notice)
@@ -1040,7 +1100,7 @@ class RaceEngineerOrchestrator:
         )
         yield format_status_event("consulting_research", status_msg)
         res_ret = await self.a2a.retrieve_evidence(
-            query=user_message,
+            query=query_for_search,
             year=year,
             grand_prix=grand_prix,
             corner=corner,
@@ -1056,7 +1116,7 @@ class RaceEngineerOrchestrator:
                 "Verifying timings and facts across official records...",
             )
             res_ver = await self.a2a.verify_findings(
-                user_query=user_message,
+                user_query=query_for_search,
                 retrieved_summary=res_ret.get("summary", ""),
                 findings=res_ret.get("findings", []),
                 sources=res_ret.get("sources", []),
@@ -1073,7 +1133,7 @@ class RaceEngineerOrchestrator:
             requested_format = detect_requested_chart_format(user_message)
             viz_res = await self.a2a.render_viz(
                 dataset_id=dataset_id,
-                user_query=user_message,
+                user_query=query_for_search,
                 domain="verified_research",
                 summary=res_ver.get("verified_summary") or res_ret.get("summary", ""),
                 display_preferences={"chart_format": requested_format},
@@ -1198,12 +1258,18 @@ class RaceEngineerOrchestrator:
             session.add_user_message(user_message)
             session.add_assistant_message(engineer_text)
             clean_drivers = [d for d in (drivers or []) if d and not str(d).startswith("AUTO")]
+            if not clean_drivers:
+                clean_drivers = self._extract_drivers_in_order(query_for_search.lower())
+            m_res_year = re.search(r"\b(19\d\d|20\d\d)\b", query_for_search)
+            eff_res_year = year or (int(m_res_year.group(1)) if m_res_year else None)
             session.update_entities(
-                year=year,
+                year=eff_res_year,
                 grand_prix=grand_prix,
                 drivers=clean_drivers or None,
                 corner=corner,
                 tool="verified_research",
+                last_query=query_for_search,
+                last_route="agent_gap_pipeline",
             )
             return
 
@@ -1352,14 +1418,19 @@ class RaceEngineerOrchestrator:
                     "circuit_key": last_ent.circuit_key,
                     "drivers": list(last_ent.drivers or []),
                     "corner": last_ent.corner,
+                    "tool": last_ent.tool,
+                    "last_query": getattr(last_ent, "last_query", None),
+                    "last_route": getattr(last_ent, "last_route", None),
                 }
                 if last_ent
                 else {}
             )
+            conv_summary = session.format_recent_history(max_turns=4)
             route_decision = await self.a2a.route_query(
                 user_message,
                 has_prior_turns=bool(getattr(session, "turns", None)),
                 session_entities=session_ent_dict,
+                conversation_summary=conv_summary,
             )
             route_name = route_decision.get("route", "fallback")
             route_constraints = route_decision.get("constraints") or {}
@@ -1388,6 +1459,36 @@ class RaceEngineerOrchestrator:
                 )
                 engineer_text = ""
                 async for chunk in self._stream_commentary_helper(greeting_prompt, fb_greeting, session):
+                    yield format_text_event(chunk)
+                    engineer_text += chunk
+                session.add_user_message(user_message)
+                session.add_assistant_message(engineer_text)
+                return
+
+            if route_name == "conversational_followup":
+                yield format_status_event("routing", "Checking race engineer notes...")
+                yield format_trace_event(
+                    data_domain="conversation",
+                    provider="routing_agent",
+                    confidence=route_decision.get("confidence", 0.9),
+                    a2a_hops=self.a2a.get_hops(),
+                    notes=route_decision.get("reason") or "Conversational follow-up answered using active session context.",
+                )
+                history_block = session.format_recent_history(max_turns=6, max_chars_per_turn=320)
+                fb_followup = (
+                    route_decision.get("conversational_reply")
+                    or "Copy that — let me know if you'd like to compare another season, driver, or corner telemetry trace from here."
+                )
+                followup_prompt = (
+                    f"Conversation History:\n{history_block or 'None'}\n\n"
+                    f"User Follow-up: '{user_message}'\n"
+                    "Instructions:\n"
+                    "- Respond directly and naturally like a helpful Formula 1 Race Engineer continuing the conversation above.\n"
+                    "- Reference only verified numbers/facts already established in Conversation History, or explain Formula 1 context concisely.\n"
+                    "- Never invent lap times, finishing positions, or statistics not present in the prior turns; if fresh season/race data is needed, invite the user to name the season or race."
+                )
+                engineer_text = ""
+                async for chunk in self._stream_commentary_helper(followup_prompt, fb_followup, session):
                     yield format_text_event(chunk)
                     engineer_text += chunk
                 session.add_user_message(user_message)
@@ -1430,6 +1531,11 @@ class RaceEngineerOrchestrator:
                 (route_name == "agent_gap_pipeline" and not route_decision.get("telemetry_mode"))
                 or self._parse_research_intent(user_message)
             ):
+                resolved_gap_query = (
+                    self._resolve_contextual_query(user_message, session, route_constraints)
+                    if getattr(session, "turns", None)
+                    else user_message
+                )
                 async for ev in self._stream_research_response(
                     user_message,
                     session,
@@ -1437,6 +1543,7 @@ class RaceEngineerOrchestrator:
                     grand_prix=route_constraints.get("grand_prix"),
                     corner=route_constraints.get("corner"),
                     drivers=route_constraints.get("drivers"),
+                    effective_query=resolved_gap_query,
                 ):
                     yield ev
                 return
@@ -1570,6 +1677,8 @@ class RaceEngineerOrchestrator:
                     grand_prix=stint_intent["grand_prix"],
                     drivers=stint_intent["drivers"],
                     tool="strategy",
+                    last_query=user_message,
+                    last_route="direct_telemetry",
                 )
 
                 _RESPONSE_CACHE[stint_cache_key] = {
@@ -1721,6 +1830,8 @@ class RaceEngineerOrchestrator:
                     grand_prix=full_lap_intent["grand_prix"],
                     drivers=[full_lap_intent["driver1"], full_lap_intent["driver2"]],
                     tool="full_lap",
+                    last_query=user_message,
+                    last_route="direct_telemetry",
                 )
 
                 _RESPONSE_CACHE[full_lap_cache_key] = {
@@ -1921,6 +2032,8 @@ class RaceEngineerOrchestrator:
                     drivers=resolved_drivers,
                     corner=corner_intent["corner"],
                     tool="telemetry",
+                    last_query=user_message,
+                    last_route="direct_telemetry",
                 )
 
                 _RESPONSE_CACHE[corner_cache_key] = {
@@ -1936,9 +2049,14 @@ class RaceEngineerOrchestrator:
             # ==========================================
             yield format_status_event("analyzing", "Analyzing query and formulating historical parameters...")
 
-            sql_to_run = self._fallback_generate_sql(user_message)
+            resolved_hist_query = (
+                self._resolve_contextual_query(user_message, session, route_constraints)
+                if getattr(session, "turns", None)
+                else user_message
+            )
+            sql_to_run = self._fallback_generate_sql(resolved_hist_query)
 
-            q_words = re.findall(r"\b[a-zA-Z]{3,}\b", user_message.lower())
+            q_words = re.findall(r"\b[a-zA-Z]{3,}\b", resolved_hist_query.lower())
             f1_common_terms = {
                 "formula", "race", "grand", "prix", "driver", "team", "points", "winner", "win", "won",
                 "champion", "championship", "standings", "qualifying", "pole", "lap", "season", "sprint", "circuit",
@@ -1946,13 +2064,15 @@ class RaceEngineerOrchestrator:
                 "monza", "silverstone", "spa", "brazil", "monaco", "canada", "austria", "suzuka", "telemetry",
                 "results", "podium", "podiums", "fastest", "pit", "stop", "stewards", "engine"
             }
-            has_f1_context = any(w in f1_common_terms for w in q_words) or bool(
-                re.search(r"(?<!non[\s-])\b(?:f1|gp)\b", user_message.lower())
+            has_f1_context = (
+                any(w in f1_common_terms for w in q_words)
+                or bool(re.search(r"(?<!non[\s-])\b(?:f1|gp)\b", resolved_hist_query.lower()))
+                or bool(route_constraints.get("drivers") or route_constraints.get("grand_prix"))
             )
 
             if not sql_to_run:
                 # Check for ambiguous gibberish
-                if not has_f1_context and len(q_words) > 0 and not any(k in user_message.lower() for k in ["who", "what", "where", "when", "how", "list", "show"]):
+                if not has_f1_context and len(q_words) > 0 and not any(k in resolved_hist_query.lower() for k in ["who", "what", "where", "when", "how", "list", "show"]):
                     clarify_msg = (
                         "Could you please clarify your request? "
                         "For car telemetry comparisons (2023–present), specify two drivers, a corner, and a circuit "
@@ -1968,9 +2088,9 @@ class RaceEngineerOrchestrator:
             yield format_status_event("querying_sql", "Looking up official Formula 1 race records...")
 
             hist_res = await self.a2a.query_historical(
-                question=user_message if not sql_to_run else None,
+                question=resolved_hist_query if not sql_to_run else None,
                 sql=sql_to_run,
-                chart_title=user_message,
+                chart_title=resolved_hist_query,
             )
 
             if not hist_res.get("success") or hist_res.get("row_count", 0) == 0:
@@ -1978,7 +2098,14 @@ class RaceEngineerOrchestrator:
                     err_msg = hist_res.get("error") or "No matching records in historical database (covers 1950–2024)."
                     fb_state = {"handled": False}
                     async for ev in self._stream_research_response(
-                        user_message, session, fallback_reason=err_msg, outcome=fb_state
+                        user_message,
+                        session,
+                        fallback_reason=err_msg,
+                        outcome=fb_state,
+                        year=route_constraints.get("year"),
+                        grand_prix=route_constraints.get("grand_prix"),
+                        drivers=route_constraints.get("drivers"),
+                        effective_query=resolved_hist_query,
                     ):
                         yield ev
                     if fb_state["handled"]:
@@ -2003,7 +2130,7 @@ class RaceEngineerOrchestrator:
             dataset_id = hist_res["dataset_id"]
             viz_res = await self.a2a.render_viz(
                 dataset_id=dataset_id,
-                user_query=user_message,
+                user_query=resolved_hist_query,
                 domain="historical_sql",
                 summary=hist_res.get("summary", ""),
                 display_preferences={"chart_format": requested_format},
@@ -2028,8 +2155,8 @@ class RaceEngineerOrchestrator:
             }
             yield format_trace_event(**trace_payload)
 
-            hist_caption = viz_res.get("title") or hist_res.get("summary") or user_message
-            hist_chart_kwargs = self._build_historical_chart_kwargs(viz_res, fallback_title=user_message)
+            hist_caption = viz_res.get("title") or hist_res.get("summary") or resolved_hist_query
+            hist_chart_kwargs = self._build_historical_chart_kwargs(viz_res, fallback_title=resolved_hist_query)
             if hist_chart_kwargs:
                 yield format_chart_event(**hist_chart_kwargs)
 
@@ -2040,11 +2167,12 @@ class RaceEngineerOrchestrator:
             fb_text = clean_hist_summary
             prompt = (
                 f"User Question: '{user_message}'\n"
+                f"Resolved Query Focus: '{resolved_hist_query}'\n"
                 f"Verified Historical Data:\n{clean_hist_summary}\n\n"
                 "Instructions:\n"
                 "- A KPI card, data table, or chart is already displayed on screen. Do not recite internal schema details or IDs.\n"
-                "- Provide a concise, high-signal 1 to 3 sentence race engineer answer in authentic F1 pit-wall radio tone.\n"
-                "- Direct answer first, quoting exact verified names, teams, positions, and times."
+                "- Speak naturally to the user like an authentic F1 Race Engineer continuing this conversation (connect to earlier turns when relevant).\n"
+                "- Provide a concise, high-signal 1 to 3 sentence answer directly quoting exact verified names, teams, positions, and times."
             )
             async for chunk in self._stream_commentary_helper(prompt, fb_text, session):
                 yield format_text_event(chunk)
@@ -2052,7 +2180,18 @@ class RaceEngineerOrchestrator:
 
             session.add_user_message(user_message)
             session.add_assistant_message(engineer_text)
-            session.update_entities(tool="historical_sql")
+            m_hist_year = re.search(r"\b(19\d\d|20\d\d)\b", resolved_hist_query)
+            hist_year = route_constraints.get("year") or (int(m_hist_year.group(1)) if m_hist_year else None)
+            hist_drivers = route_constraints.get("drivers") or self._extract_drivers_in_order(resolved_hist_query.lower())
+            session.update_entities(
+                year=hist_year,
+                grand_prix=route_constraints.get("grand_prix"),
+                circuit_key=route_constraints.get("circuit_key"),
+                drivers=hist_drivers or None,
+                tool="historical_sql",
+                last_query=resolved_hist_query,
+                last_route="direct_historical",
+            )
 
             cache_key = f"sql:{hashlib.sha256(user_message.strip().lower().encode('utf-8')).hexdigest()}"
             if hist_chart_kwargs:
