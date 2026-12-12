@@ -1,0 +1,46 @@
+{
+  "cli_version": "0.13.4",
+  "checkpoint_id": "01M9N0112QX0K4CTETEHJTDJF9",
+  "strategy": "manual-commit",
+  "branch": "master",
+  "checkpoints_count": 9,
+  "files_touched": [
+    "PitWall_AI_Team_Nine.pptx",
+    "backend/app/main.py",
+    "backend/requirements.txt",
+    "frontend/src/App.tsx",
+    "frontend/src/components/ChatPanel/ComposerBar.tsx",
+    "frontend/src/components/ChatPanel/MessageBubble.tsx",
+    "frontend/src/components/ChatPanel/TurnItem.tsx",
+    "frontend/src/hooks/useAuth.ts"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 3123061,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 26161922,
+    "output_tokens": 105104,
+    "api_call_count": 83
+  },
+  "redaction": {
+    "replacements": 248,
+    "layers": {
+      "betterleaks": 88,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 121,
+      "credentialed_uri": 0,
+      "entropy": 85,
+      "key_context": 0,
+      "provider_token": 1,
+      "shell_stdin": 0
+    }
+  }
+}
