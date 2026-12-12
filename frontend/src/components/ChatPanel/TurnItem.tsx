@@ -5,9 +5,15 @@ import { MessageBubble } from './MessageBubble';
 
 interface TurnItemProps {
   message: ChatMessage;
+  speakingMessageId?: string | null;
+  onToggleSpeak?: (messageId: string, text: string) => void;
 }
 
-export function TurnItem({ message }: TurnItemProps) {
+export function TurnItem({
+  message,
+  speakingMessageId = null,
+  onToggleSpeak,
+}: TurnItemProps) {
   if (message.role === 'user') {
     return (
       <div className="flex w-full justify-end">
@@ -35,7 +41,13 @@ export function TurnItem({ message }: TurnItemProps) {
       )}
 
       {/* 3) Race Engineer Text Below */}
-      {showProse && <MessageBubble message={message} />}
+      {showProse && (
+        <MessageBubble
+          message={message}
+          isSpeaking={speakingMessageId === message.id}
+          onToggleSpeak={onToggleSpeak}
+        />
+      )}
     </article>
   );
 }

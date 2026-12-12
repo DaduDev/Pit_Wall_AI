@@ -32,7 +32,7 @@ function formatSupabaseAuthError(rawMessage: string): string {
     return 'Password must be at least 6 characters long.';
   }
   if (lower.includes('failed to fetch') || lower.includes('networkerror')) {
-    return 'Unable to reach the authentication server. Check your internet connection and Supabase configuration (VITE_SUPABASE_URL).';
+    return 'Unable to reach the authentication server. Check your internet connection, ensure your Supabase project is active (not paused), and verify VITE_SUPABASE_URL.';
   }
   return msg || 'Authentication failed. Please try again.';
 }
@@ -156,10 +156,21 @@ export function useAuth() {
     setAuthState((prev) => ({ ...prev, error: null, confirmationMessage: null }));
     try {
       const supabase = getSupabaseClient();
-      const { data, error } = await supabase.auth.signInWithPassword({
+      let result = await supabase.auth.signInWithPassword({
         email: cleanEmail,
         password,
       });
+      if (
+        result.error &&
+        /failed to fetch|networkerror/i.test(result.error.message || '')
+      ) {
+        await new Promise((r) => setTimeout(r, 700));
+        result = await supabase.auth.signInWithPassword({
+          email: cleanEmail,
+          password,
+        });
+      }
+      const { data, error } = result;
 
       if (error) {
         setAuthState((prev) => ({
@@ -225,11 +236,23 @@ export function useAuth() {
       setAuthState((prev) => ({ ...prev, error: null, confirmationMessage: null }));
       try {
         const supabase = getSupabaseClient();
-        const { data, error } = await supabase.auth.signUp({
+        let result = await supabase.auth.signUp({
           email: cleanEmail,
           password,
           options: cleanName ? { data: { display_name: cleanName } } : undefined,
         });
+        if (
+          result.error &&
+          /failed to fetch|networkerror/i.test(result.error.message || '')
+        ) {
+          await new Promise((r) => setTimeout(r, 700));
+          result = await supabase.auth.signUp({
+            email: cleanEmail,
+            password,
+            options: cleanName ? { data: { display_name: cleanName } } : undefined,
+          });
+        }
+        const { data, error } = result;
 
         if (error) {
           setAuthState((prev) => ({

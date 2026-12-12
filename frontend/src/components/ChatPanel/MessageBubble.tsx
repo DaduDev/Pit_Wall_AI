@@ -1,13 +1,19 @@
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { Terminal, User as UserIcon } from 'lucide-react';
+import { Square, Terminal, User as UserIcon, Volume2 } from 'lucide-react';
 import { ChatMessage } from '../../types';
 
 interface MessageBubbleProps {
   message: ChatMessage;
+  isSpeaking?: boolean;
+  onToggleSpeak?: (messageId: string, text: string) => void;
 }
 
-export function MessageBubble({ message }: MessageBubbleProps) {
+export function MessageBubble({
+  message,
+  isSpeaking = false,
+  onToggleSpeak,
+}: MessageBubbleProps) {
   const isAssistant = message.role === 'assistant';
   const isWarningOrError =
     isAssistant &&
@@ -32,20 +38,48 @@ export function MessageBubble({ message }: MessageBubbleProps) {
 
   return (
     <div className="w-full space-y-1.5">
-      {/* Header bar: role icon, label, and timestamp */}
-      <div className="flex items-center space-x-1.5 text-[11px] font-mono text-[#94A3B8]">
-        <Terminal
-          className={`h-3 w-3 ${isWarningOrError ? 'text-amber-400' : 'text-[#E10600]'}`}
-        />
-        <span
-          className={`font-semibold ${
-            isWarningOrError ? 'text-amber-400' : 'text-[#E10600]'
-          }`}
-        >
-          {isWarningOrError ? 'PITWALL WARNING / NOTICE' : 'PITWALL ENGINEER'}
-        </span>
-        <span>•</span>
-        <span>{message.timestamp}</span>
+      {/* Header bar: role icon, label, timestamp & voice playback */}
+      <div className="flex items-center justify-between text-[11px] font-mono text-[#94A3B8]">
+        <div className="flex items-center space-x-1.5">
+          <Terminal
+            className={`h-3 w-3 ${isWarningOrError ? 'text-amber-400' : 'text-[#E10600]'}`}
+          />
+          <span
+            className={`font-semibold ${
+              isWarningOrError ? 'text-amber-400' : 'text-[#E10600]'
+            }`}
+          >
+            {isWarningOrError ? 'PITWALL WARNING / NOTICE' : 'PITWALL ENGINEER'}
+          </span>
+          <span>•</span>
+          <span>{message.timestamp}</span>
+        </div>
+
+        {onToggleSpeak && !message.isStreaming && message.content.trim().length > 0 && (
+          <button
+            type="button"
+            onClick={() => onToggleSpeak(message.id, message.content)}
+            title={isSpeaking ? 'Stop Pit-Wall Radio audio' : 'Play Pit-Wall Radio debrief'}
+            aria-label={isSpeaking ? 'Stop audio' : 'Play audio'}
+            className={`inline-flex items-center space-x-1 rounded-md border px-2 py-0.5 text-[10px] font-mono transition-colors ${
+              isSpeaking
+                ? 'border-[#E10600]/60 bg-[#E10600]/15 text-[#FCA5A5]'
+                : 'border-[#1E293B] bg-[#0B0F17] text-[#94A3B8] hover:border-[#38BDF8]/50 hover:text-white'
+            }`}
+          >
+            {isSpeaking ? (
+              <>
+                <Square className="h-2.5 w-2.5 fill-current" />
+                <span>Stop</span>
+              </>
+            ) : (
+              <>
+                <Volume2 className="h-3 w-3 text-[#38BDF8]" />
+                <span>Radio</span>
+              </>
+            )}
+          </button>
+        )}
       </div>
 
       {/* Full-width readable Race Engineer prose card */}

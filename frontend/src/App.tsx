@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Loader2, LogOut, Plus } from 'lucide-react';
 import { useAuth } from './hooks/useAuth';
 import { useSSEStream } from './hooks/useSSEStream';
+import { useVoiceRadio } from './hooks/useVoiceRadio';
 import { LoginPage } from './components/Auth/LoginPage';
 import { WelcomeHero } from './components/ChatPanel/WelcomeHero';
 import { TurnItem } from './components/ChatPanel/TurnItem';
-import { ComposerBar } from './components/ChatPanel/ComposerBar';
+import { ComposerBar, VoiceDraft } from './components/ChatPanel/ComposerBar';
 import { ErrorBoundary } from './components/ErrorBoundary/ErrorBoundary';
 
 export default function App() {
@@ -31,6 +32,47 @@ export default function App() {
   );
 
   const { messages, isStreaming, sendMessage, resetChat } = useSSEStream(onSessionExpired);
+  const lastSpokenMsgIdRef = useRef<string | null>(null);
+  const [voiceDraft, setVoiceDraft] = useState<VoiceDraft | null>(null);
+
+  const {
+    isRecording,
+    isTranscribing,
+    interimTranscript,
+    voiceError,
+    clearVoiceError,
+    autoRadio,
+    toggleAutoRadio,
+    speakingMessageId,
+    toggleRecording,
+    speakMessage,
+    stopSpeaking,
+  } = useVoiceRadio({
+    onTranscriptReady: useCallback((spokenText: string) => {
+      // Populate ComposerBar so user can edit before sending (never auto-submit)
+      setVoiceDraft({ id: Date.now(), text: spokenText });
+    }, []),
+  });
+
+  const handleToggleSpeaker = useCallback(() => {
+    if (speakingMessageId) {
+      stopSpeaking();
+      if (autoRadio) {
+        toggleAutoRadio();
+      }
+      return;
+    }
+    const nextEnabled = toggleAutoRadio();
+    if (nextEnabled) {
+      const latestAssistant = [...messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && !m.isStreaming && m.content.trim().length > 0);
+      if (latestAssistant) {
+        lastSpokenMsgIdRef.current = latestAssistant.id;
+        void speakMessage(latestAssistant.id, latestAssistant.content);
+      }
+    }
+  }, [autoRadio, messages, speakMessage, speakingMessageId, stopSpeaking, toggleAutoRadio]);
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const feedContentRef = useRef<HTMLDivElement>(null);
@@ -63,10 +105,22 @@ export default function App() {
       if (shouldAutoScrollRef.current) {
         requestAnimationFrame(() => scrollToBottom(false));
       }
+      // Auto-speak Engineer debrief only when Auto-Radio speaker toggle is ON
+      const lastMsg = messages[messages.length - 1];
+      if (
+        autoRadio &&
+        lastMsg &&
+        lastMsg.role === 'assistant' &&
+        lastMsg.content.trim() &&
+        lastSpokenMsgIdRef.current !== lastMsg.id
+      ) {
+        lastSpokenMsgIdRef.current = lastMsg.id;
+        void speakMessage(lastMsg.id, lastMsg.content);
+      }
       return () => clearTimeout(timer);
     }
     isStreamingRef.current = isStreaming;
-  }, [isStreaming, scrollToBottom]);
+  }, [autoRadio, isStreaming, messages, scrollToBottom, speakMessage]);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -113,8 +167,14 @@ export default function App() {
     return () => observer.disconnect();
   }, [messages.length, scrollToBottom]);
 
-  const handleSignOut = async () => {
+  const handleResetChat = useCallback(() => {
+    stopSpeaking();
+    lastSpokenMsgIdRef.current = null;
     resetChat();
+  }, [resetChat, stopSpeaking]);
+
+  const handleSignOut = async () => {
+    handleResetChat();
     await signOut();
   };
 
@@ -161,7 +221,7 @@ export default function App() {
         <div className="flex items-center space-x-3 text-xs font-mono">
           <button
             type="button"
-            onClick={resetChat}
+            onClick={handleResetChat}
             title="Start a new PitWall session"
             className="inline-flex items-center space-x-1.5 rounded-lg border border-[#1E293B] bg-[#0B0F17] px-3 py-1.5 text-xs font-mono text-[#E2E8F0] hover:border-[#E10600]/60 hover:bg-[#1A2234] hover:text-white transition-colors"
           >
@@ -204,7 +264,12 @@ export default function App() {
               className="mx-auto w-full max-w-5xl px-4 sm:px-6 pt-6 pb-40 space-y-8"
             >
               {messages.map((message) => (
-                <TurnItem key={message.id} message={message} />
+                <TurnItem
+                  key={message.id}
+                  message={message}
+                  speakingMessageId={speakingMessageId}
+                  onToggleSpeak={speakMessage}
+                />
               ))}
             </div>
           )}
@@ -212,7 +277,20 @@ export default function App() {
       </main>
 
       {/* Floating Centered Bottom Pill Composer */}
-      <ComposerBar onSend={sendMessage} disabled={isStreaming} />
+      <ComposerBar
+        onSend={sendMessage}
+        disabled={isStreaming}
+        isRecording={isRecording}
+        isTranscribing={isTranscribing}
+        interimTranscript={interimTranscript}
+        voiceDraft={voiceDraft}
+        voiceError={voiceError}
+        onClearVoiceError={clearVoiceError}
+        onToggleRecording={toggleRecording}
+        autoRadio={autoRadio}
+        isSpeaking={Boolean(speakingMessageId)}
+        onToggleAutoRadio={handleToggleSpeaker}
+      />
     </div>
   );
 }
