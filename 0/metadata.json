@@ -1,0 +1,49 @@
+{
+  "cli_version": "0.13.4",
+  "checkpoint_id": "01M9N5XKXE26G08V3B6FNVK4C6",
+  "session_id": "e52e5399-a9e6-4189-b2f6-798ed5d0de03",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-12T13:09:09.8965862Z",
+  "branch": "master",
+  "checkpoints_count": 2,
+  "save_step_count": 3,
+  "files_touched": [
+    "PitWall_AI_Team_Nine.pdf",
+    "PitWall_AI_Team_Nine.pptx",
+    "PitWall_AI_Walkthrough.mp4"
+  ],
+  "agent": "Antigravity",
+  "model": "",
+  "turn_id": "80cd8f10b811",
+  "token_usage": {
+    "input_tokens": 2342247,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 12544086,
+    "output_tokens": 22809,
+    "api_call_count": 33
+  },
+  "session_token_usage": {
+    "input_tokens": 25817981,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 466468092,
+    "output_tokens": 2163871,
+    "api_call_count": 2715
+  },
+  "redaction": {
+    "replacements": 248,
+    "layers": {
+      "betterleaks": 88,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 121,
+      "credentialed_uri": 0,
+      "entropy": 85,
+      "key_context": 0,
+      "provider_token": 1,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 75
+  }
+}
