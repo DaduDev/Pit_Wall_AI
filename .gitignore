@@ -55,3 +55,9 @@ frontend/dist/
 Thumbs.db
 .vscode/
 .idea/
+
+# Hackathon Decks, Documents & Media
+*.pdf
+*.ppt
+*.pptx
+*.mp4
